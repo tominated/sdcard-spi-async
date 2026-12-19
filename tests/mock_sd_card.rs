@@ -1,0 +1,1053 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+
+use aligned::{A1, Aligned};
+use block_device_driver::BlockDevice;
+use embedded_hal::digital::{ErrorType as DigitalErrorType, OutputPin};
+use embedded_hal_async::delay::DelayNs;
+use embedded_hal_async::spi::{ErrorType as SpiErrorType, SpiBus};
+use sdcard_spi_async::{BLOCK_SIZE, CardType, Config, DataErrorToken, Error, R1, SdCard};
+
+// -----------------------------------------------------------------------------
+// Minimal std executor (no extra dev-dependencies needed)
+// -----------------------------------------------------------------------------
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = pin!(fut);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("unexpected Poll::Pending from synchronous mock future"),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Local CRC helpers for mock verification
+// -----------------------------------------------------------------------------
+
+fn mock_crc7(data: &[u8]) -> u8 {
+    let mut crc: u8 = 0;
+    for &byte in data {
+        crc ^= byte;
+        for _ in 0..8 {
+            if crc & 0x80 != 0 {
+                crc ^= 0x89;
+            }
+            crc <<= 1;
+        }
+    }
+    ((crc >> 1) << 1) | 0x01
+}
+
+fn mock_crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &byte in data {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            if crc & 0x8000 != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+// -----------------------------------------------------------------------------
+// Mock SD card configuration & state machine
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MockCardKind {
+    SdV2HighCapacity,
+    SdV2StandardCapacity,
+    SdV1,
+    MmcUnsupported,
+}
+
+#[derive(Debug, Clone)]
+enum CardPhase {
+    Idle,
+    ReceivingCmd(Vec<u8>),
+    SendingResponse {
+        queue: VecDeque<u8>,
+        next: Option<Box<CardPhase>>,
+    },
+    /// Waiting for data block during CMD24 / CMD25.
+    WaitingWriteToken {
+        multi: bool,
+        lba: u32,
+        buf: Vec<u8>,
+    },
+    /// Receiving 512-byte payload + 2-byte CRC16.
+    ReceivingWriteData {
+        multi: bool,
+        lba: u32,
+        buf: Vec<u8>,
+    },
+    /// Busy emitting 0x00 bytes until `elapsed_us >= target_us` or `bytes_remaining == 0`.
+    BusyUntil {
+        bytes_remaining: usize,
+        until_us: u64,
+        after: Option<Box<CardPhase>>,
+    },
+    /// Streaming blocks for CMD18 (waits for CMD12 to exit).
+    MultiRead {
+        next_lba: u32,
+        queue: VecDeque<u8>,
+        cmd_buf: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct MockConfig {
+    kind: MockCardKind,
+    num_blocks: usize,
+    acmd41_idle_polls: usize,
+    cmd8_voltage_byte: u8,
+    cmd8_pattern_byte: u8,
+    corrupt_read_crc: bool,
+    read_error_token: Option<u8>,
+    write_reject_token: Option<u8>,
+    cmd13_status: u8,
+    read_delay_bytes: usize,
+    write_busy_bytes: usize,
+    write_busy_duration_us: u64,
+    read_hang_forever: bool,
+    acmd41_hang_forever: bool,
+    write_hang_forever: bool,
+    csd_raw: [u8; 16],
+    cid_raw: [u8; 16],
+}
+
+impl MockConfig {
+    fn new(kind: MockCardKind, num_blocks: usize) -> Self {
+        let mut csd_raw = [0u8; 16];
+        match kind {
+            MockCardKind::SdV2HighCapacity => {
+                // CSD v2: C_SIZE = (num_blocks / 1024) - 1
+                let c_size = (num_blocks as u32 / 1024).saturating_sub(1);
+                set_reg_bits(&mut csd_raw, 127, 126, 1);
+                set_reg_bits(&mut csd_raw, 69, 48, c_size);
+            }
+            MockCardKind::SdV2StandardCapacity | MockCardKind::SdV1 | MockCardKind::MmcUnsupported => {
+                // CSD v1: READ_BL_LEN = 9 (512B), C_SIZE_MULT = 0 (mult = 4 => 2048B/unit)
+                // For exact block counts divisible by 4: C_SIZE = (num_blocks / 4) - 1
+                assert!(
+                    num_blocks.is_multiple_of(4) && num_blocks >= 4,
+                    "SDSC mock num_blocks must be a positive multiple of 4"
+                );
+                let c_size = (num_blocks as u32 / 4) - 1;
+                set_reg_bits(&mut csd_raw, 127, 126, 0);
+                set_reg_bits(&mut csd_raw, 83, 80, 9);
+                set_reg_bits(&mut csd_raw, 73, 62, c_size);
+                set_reg_bits(&mut csd_raw, 49, 47, 0);
+            }
+        }
+
+        let mut cid_raw = [
+            0x03, b'S', b'D', b'T', b'E', b'S', b'T', b'1', 0x10, 0xDE, 0xAD, 0xBE, 0xEF, 0x00,
+            0x00, 0x01,
+        ];
+        set_reg_bits(&mut cid_raw, 19, 8, (26 << 4) | 12); // Dec 2026
+
+        Self {
+            kind,
+            num_blocks,
+            acmd41_idle_polls: 2,
+            cmd8_voltage_byte: 0x01,
+            cmd8_pattern_byte: 0xAA,
+            corrupt_read_crc: false,
+            read_error_token: None,
+            write_reject_token: None,
+            cmd13_status: 0,
+            read_delay_bytes: 0,
+            write_busy_bytes: 0,
+            write_busy_duration_us: 0,
+            read_hang_forever: false,
+            acmd41_hang_forever: false,
+            write_hang_forever: false,
+            csd_raw,
+            cid_raw,
+        }
+    }
+}
+
+fn set_reg_bits(raw: &mut [u8; 16], msb: u8, lsb: u8, value: u32) {
+    for bit in lsb..=msb {
+        let shift = bit - lsb;
+        let bit_val = ((value >> shift) & 1) as u8;
+        let byte_idx = (127 - bit) as usize / 8;
+        let bit_in_byte = bit % 8;
+        raw[byte_idx] &= !(1 << bit_in_byte);
+        raw[byte_idx] |= bit_val << bit_in_byte;
+    }
+}
+
+struct MockState {
+    cfg: MockConfig,
+    storage: Vec<u8>,
+    cs_high: bool,
+    clocks_while_cs_high: usize,
+    trailing_clocks_since_cs_high: usize,
+    seen_cmd0: bool,
+    in_idle: bool,
+    acmd_next: bool,
+    acmd41_count: usize,
+    crc_enabled: bool,
+    block_len: u32,
+    phase: CardPhase,
+    elapsed_us: u64,
+    commands_seen: Vec<(u8, u32)>,
+    last_pre_erase_count: Option<u32>,
+    flush_count: usize,
+    pending_external_busy_until_us: Option<u64>,
+    cs_high_transitions: usize,
+    expect_stuff_byte_after_cmd12: bool,
+}
+
+impl MockState {
+    fn new(cfg: MockConfig) -> Self {
+        let storage = vec![0u8; cfg.num_blocks * BLOCK_SIZE];
+        Self {
+            cfg,
+            storage,
+            cs_high: true,
+            clocks_while_cs_high: 0,
+            trailing_clocks_since_cs_high: 0,
+            seen_cmd0: false,
+            in_idle: true,
+            acmd_next: false,
+            acmd41_count: 0,
+            crc_enabled: false,
+            block_len: 512,
+            phase: CardPhase::Idle,
+            elapsed_us: 0,
+            commands_seen: Vec::new(),
+            last_pre_erase_count: None,
+            flush_count: 0,
+            pending_external_busy_until_us: None,
+            cs_high_transitions: 0,
+            expect_stuff_byte_after_cmd12: false,
+        }
+    }
+
+    fn set_cs(&mut self, high: bool) {
+        if self.cs_high == high {
+            return;
+        }
+        self.cs_high = high;
+        if high {
+            self.cs_high_transitions += 1;
+            self.trailing_clocks_since_cs_high = 0;
+        } else if let Some(until_us) = self.pending_external_busy_until_us.take()
+            && self.elapsed_us < until_us
+        {
+            self.phase = CardPhase::BusyUntil {
+                bytes_remaining: usize::MAX,
+                until_us,
+                after: None,
+            };
+        }
+    }
+
+    fn transfer_byte(&mut self, mosi: u8) -> u8 {
+        if self.cs_high {
+            assert_eq!(mosi, 0xFF, "MOSI must be 0xFF while CS is high");
+            self.clocks_while_cs_high += 8;
+            self.trailing_clocks_since_cs_high += 8;
+            return 0xFF;
+        }
+
+        // Advance phase machine
+        let current = std::mem::replace(&mut self.phase, CardPhase::Idle);
+        match current {
+            CardPhase::Idle => {
+                if mosi == 0xFF {
+                    self.phase = CardPhase::Idle;
+                    0xFF
+                } else {
+                    assert_eq!(mosi & 0xC0, 0x40, "command start byte must have 01xxxxxx");
+                    self.phase = CardPhase::ReceivingCmd(vec![mosi]);
+                    0xFF
+                }
+            }
+            CardPhase::ReceivingCmd(mut bytes) => {
+                bytes.push(mosi);
+                if bytes.len() == 6 {
+                    self.handle_command(&bytes);
+                } else {
+                    self.phase = CardPhase::ReceivingCmd(bytes);
+                }
+                0xFF
+            }
+            CardPhase::SendingResponse { mut queue, next } => {
+                let out = queue.pop_front().unwrap_or(0xFF);
+                if queue.is_empty() {
+                    self.phase = next.map(|b| *b).unwrap_or(CardPhase::Idle);
+                } else {
+                    self.phase = CardPhase::SendingResponse { queue, next };
+                }
+                out
+            }
+            CardPhase::BusyUntil {
+                mut bytes_remaining,
+                until_us,
+                after,
+            } => {
+                let time_done = self.elapsed_us >= until_us;
+                if bytes_remaining > 0 && bytes_remaining != usize::MAX {
+                    bytes_remaining -= 1;
+                }
+                let bytes_done = bytes_remaining == 0;
+                if (time_done && bytes_done)
+                    || (until_us > 0 && time_done && bytes_remaining == usize::MAX)
+                {
+                    self.phase = after.map(|b| *b).unwrap_or(CardPhase::Idle);
+                    0xFF
+                } else {
+                    self.phase = CardPhase::BusyUntil {
+                        bytes_remaining,
+                        until_us,
+                        after,
+                    };
+                    0x00
+                }
+            }
+            CardPhase::WaitingWriteToken { multi, lba, buf } => {
+                if mosi == 0xFF {
+                    self.phase = CardPhase::WaitingWriteToken { multi, lba, buf };
+                    return 0xFF;
+                }
+                if !multi && mosi == 0xFE {
+                    self.phase = CardPhase::ReceivingWriteData { multi, lba, buf };
+                    return 0xFF;
+                }
+                if multi && mosi == 0xFC {
+                    self.phase = CardPhase::ReceivingWriteData { multi, lba, buf };
+                    return 0xFF;
+                }
+                if multi && mosi == 0xFD {
+                    self.phase = self.make_write_busy_phase(None);
+                    return 0xFF;
+                }
+                panic!("unexpected write token: {mosi:#04x}");
+            }
+            CardPhase::ReceivingWriteData {
+                multi,
+                lba,
+                mut buf,
+            } => {
+                buf.push(mosi);
+                if buf.len() == BLOCK_SIZE + 2 {
+                    let data = &buf[..BLOCK_SIZE];
+                    let crc_rx = u16::from_be_bytes([buf[BLOCK_SIZE], buf[BLOCK_SIZE + 1]]);
+                    let resp_token = if let Some(tok) = self.cfg.write_reject_token {
+                        tok
+                    } else if self.crc_enabled && mock_crc16(data) != crc_rx {
+                        0x0B // CRC error token
+                    } else {
+                        let start = lba as usize * BLOCK_SIZE;
+                        self.storage[start..start + BLOCK_SIZE].copy_from_slice(data);
+                        0x05 // Accepted
+                    };
+
+                    let next = if multi && resp_token == 0x05 {
+                        Some(Box::new(CardPhase::WaitingWriteToken {
+                            multi: true,
+                            lba: lba + 1,
+                            buf: Vec::with_capacity(BLOCK_SIZE + 2),
+                        }))
+                    } else {
+                        None
+                    };
+                    let after_resp = self.make_write_busy_phase(next);
+                    let mut q = VecDeque::new();
+                    q.push_back(resp_token);
+                    self.phase = CardPhase::SendingResponse {
+                        queue: q,
+                        next: Some(Box::new(after_resp)),
+                    };
+                } else {
+                    self.phase = CardPhase::ReceivingWriteData { multi, lba, buf };
+                }
+                0xFF
+            }
+            CardPhase::MultiRead {
+                mut next_lba,
+                mut queue,
+                mut cmd_buf,
+            } => {
+                // Check if host is transmitting CMD12
+                if !cmd_buf.is_empty() || mosi != 0xFF {
+                    cmd_buf.push(mosi);
+                    if cmd_buf.len() == 6 {
+                        let cmd_idx = cmd_buf[0] & 0x3F;
+                        assert_eq!(cmd_idx, 12, "expected CMD12 to stop multi-block read");
+                        self.expect_stuff_byte_after_cmd12 = true;
+                        self.commands_seen.push((12, 0));
+                        let mut q = VecDeque::new();
+                        q.push_back(0xFF); // stuff byte
+                        q.push_back(0x00); // R1 OK
+                        self.phase = CardPhase::SendingResponse {
+                            queue: q,
+                            next: None,
+                        };
+                        return 0xFF;
+                    }
+                    self.phase = CardPhase::MultiRead {
+                        next_lba,
+                        queue,
+                        cmd_buf,
+                    };
+                    return 0xFF;
+                }
+
+                if queue.is_empty() {
+                    if self.cfg.read_hang_forever {
+                        self.phase = CardPhase::MultiRead {
+                            next_lba,
+                            queue,
+                            cmd_buf,
+                        };
+                        return 0xFF;
+                    }
+                    if let Some(err) = self.cfg.read_error_token {
+                        queue.push_back(err);
+                    } else if (next_lba as usize) >= self.cfg.num_blocks {
+                        queue.push_back(DataErrorToken::OUT_OF_RANGE.bits());
+                    } else {
+                        for _ in 0..self.cfg.read_delay_bytes {
+                            queue.push_back(0xFF);
+                        }
+                        self.push_read_block(&mut queue, next_lba);
+                        next_lba += 1;
+                    }
+                }
+                let out = queue.pop_front().unwrap_or(0xFF);
+                self.phase = CardPhase::MultiRead {
+                    next_lba,
+                    queue,
+                    cmd_buf,
+                };
+                out
+            }
+        }
+    }
+
+    fn make_write_busy_phase(&self, after: Option<Box<CardPhase>>) -> CardPhase {
+        if self.cfg.write_hang_forever {
+            CardPhase::BusyUntil {
+                bytes_remaining: usize::MAX,
+                until_us: u64::MAX,
+                after,
+            }
+        } else if self.cfg.write_busy_bytes > 0 || self.cfg.write_busy_duration_us > 0 {
+            CardPhase::BusyUntil {
+                bytes_remaining: self.cfg.write_busy_bytes,
+                until_us: self.elapsed_us + self.cfg.write_busy_duration_us,
+                after,
+            }
+        } else {
+            after.map(|b| *b).unwrap_or(CardPhase::Idle)
+        }
+    }
+
+    fn push_read_block(&self, queue: &mut VecDeque<u8>, lba: u32) {
+        let start = lba as usize * BLOCK_SIZE;
+        let data = &self.storage[start..start + BLOCK_SIZE];
+        let mut crc = mock_crc16(data);
+        if self.cfg.corrupt_read_crc {
+            crc ^= 0xFFFF;
+        }
+        queue.push_back(0xFE);
+        queue.extend(data.iter().copied());
+        queue.extend(crc.to_be_bytes());
+    }
+
+    fn translate_addr(&self, arg: u32) -> u32 {
+        match self.cfg.kind {
+            MockCardKind::SdV2HighCapacity => arg,
+            MockCardKind::SdV2StandardCapacity | MockCardKind::SdV1 | MockCardKind::MmcUnsupported => {
+                assert_eq!(arg % BLOCK_SIZE as u32, 0, "byte address must be 512-byte aligned");
+                arg / BLOCK_SIZE as u32
+            }
+        }
+    }
+
+    fn handle_command(&mut self, frame: &[u8]) {
+        let cmd = frame[0] & 0x3F;
+        let arg = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]);
+        let rx_crc = frame[5];
+
+        if cmd == 0 || cmd == 8 || self.crc_enabled {
+            let expected = mock_crc7(&frame[..5]);
+            assert_eq!(
+                rx_crc, expected,
+                "bad CRC7 for CMD{cmd}: got {rx_crc:#04x}, expected {expected:#04x}"
+            );
+        }
+
+        if cmd == 0 {
+            assert!(
+                self.clocks_while_cs_high >= 74,
+                "SD spec requires >=74 CS-high clocks before CMD0 (got {})",
+                self.clocks_while_cs_high
+            );
+            self.seen_cmd0 = true;
+            self.in_idle = true;
+            self.acmd_next = false;
+            self.acmd41_count = 0;
+            self.crc_enabled = false;
+            self.commands_seen.push((cmd, arg));
+            self.queue_r1(R1::IN_IDLE_STATE.bits(), None);
+            return;
+        }
+
+        assert!(self.seen_cmd0, "CMD{cmd} sent before CMD0");
+
+        let is_acmd = self.acmd_next;
+        self.acmd_next = false;
+        self.commands_seen.push((cmd, arg));
+
+        if is_acmd {
+            match cmd {
+                41 => {
+                    if self.cfg.kind == MockCardKind::MmcUnsupported {
+                        self.queue_r1((R1::IN_IDLE_STATE | R1::ILLEGAL_COMMAND).bits(), None);
+                        return;
+                    }
+                    self.acmd41_count += 1;
+                    if self.cfg.acmd41_hang_forever || self.acmd41_count <= self.cfg.acmd41_idle_polls {
+                        self.queue_r1(R1::IN_IDLE_STATE.bits(), None);
+                    } else {
+                        self.in_idle = false;
+                        self.queue_r1(0x00, None);
+                    }
+                }
+                23 => {
+                    self.last_pre_erase_count = Some(arg);
+                    self.queue_r1(0x00, None);
+                }
+                _ => self.queue_r1(R1::ILLEGAL_COMMAND.bits(), None),
+            }
+            return;
+        }
+
+        match cmd {
+            8 => {
+                if self.cfg.kind == MockCardKind::SdV1 {
+                    self.queue_r1((R1::IN_IDLE_STATE | R1::ILLEGAL_COMMAND).bits(), None);
+                } else {
+                    let mut q = VecDeque::new();
+                    q.push_back(R1::IN_IDLE_STATE.bits());
+                    q.push_back(0x00);
+                    q.push_back(0x00);
+                    q.push_back(self.cfg.cmd8_voltage_byte);
+                    q.push_back(self.cfg.cmd8_pattern_byte);
+                    self.phase = CardPhase::SendingResponse {
+                        queue: q,
+                        next: None,
+                    };
+                }
+            }
+            55 => {
+                self.acmd_next = true;
+                self.queue_r1(if self.in_idle { R1::IN_IDLE_STATE.bits() } else { 0x00 }, None);
+            }
+            58 => {
+                let mut ocr: u32 = 0x80FF_8000; // power-up complete + voltage window
+                if self.cfg.kind == MockCardKind::SdV2HighCapacity {
+                    ocr |= 1 << 30; // CCS = 1
+                }
+                let mut q = VecDeque::new();
+                q.push_back(0x00);
+                q.extend(ocr.to_be_bytes());
+                self.phase = CardPhase::SendingResponse {
+                    queue: q,
+                    next: None,
+                };
+            }
+            16 => {
+                self.block_len = arg;
+                self.queue_r1(0x00, None);
+            }
+            59 => {
+                self.crc_enabled = arg != 0;
+                self.queue_r1(0x00, None);
+            }
+            9 | 10 => {
+                let reg = if cmd == 9 {
+                    self.cfg.csd_raw
+                } else {
+                    self.cfg.cid_raw
+                };
+                let crc = mock_crc16(&reg);
+                let mut q = VecDeque::new();
+                q.push_back(0x00);
+                q.push_back(0xFE);
+                q.extend(reg);
+                q.extend(crc.to_be_bytes());
+                self.phase = CardPhase::SendingResponse {
+                    queue: q,
+                    next: None,
+                };
+            }
+            13 => {
+                let mut q = VecDeque::new();
+                q.push_back(0x00);
+                q.push_back(self.cfg.cmd13_status);
+                self.phase = CardPhase::SendingResponse {
+                    queue: q,
+                    next: None,
+                };
+            }
+            17 => {
+                let lba = self.translate_addr(arg);
+                let mut q = VecDeque::new();
+                q.push_back(0x00); // R1
+                if self.cfg.read_hang_forever {
+                    // Emit only 0xFF indefinitely after R1
+                    q.extend(std::iter::repeat_n(0xFF, 8));
+                    self.phase = CardPhase::SendingResponse {
+                        queue: q,
+                        next: None,
+                    };
+                    return;
+                }
+                if let Some(err) = self.cfg.read_error_token {
+                    q.push_back(err);
+                } else {
+                    for _ in 0..self.cfg.read_delay_bytes {
+                        q.push_back(0xFF);
+                    }
+                    self.push_read_block(&mut q, lba);
+                }
+                self.phase = CardPhase::SendingResponse {
+                    queue: q,
+                    next: None,
+                };
+            }
+            18 => {
+                let lba = self.translate_addr(arg);
+                let mut q = VecDeque::new();
+                q.push_back(0x00); // R1
+                let next = Box::new(CardPhase::MultiRead {
+                    next_lba: lba,
+                    queue: VecDeque::new(),
+                    cmd_buf: Vec::new(),
+                });
+                self.phase = CardPhase::SendingResponse {
+                    queue: q,
+                    next: Some(next),
+                };
+            }
+            24 => {
+                let lba = self.translate_addr(arg);
+                self.queue_r1(
+                    0x00,
+                    Some(Box::new(CardPhase::WaitingWriteToken {
+                        multi: false,
+                        lba,
+                        buf: Vec::with_capacity(BLOCK_SIZE + 2),
+                    })),
+                );
+            }
+            25 => {
+                let lba = self.translate_addr(arg);
+                self.queue_r1(
+                    0x00,
+                    Some(Box::new(CardPhase::WaitingWriteToken {
+                        multi: true,
+                        lba,
+                        buf: Vec::with_capacity(BLOCK_SIZE + 2),
+                    })),
+                );
+            }
+            _ => self.queue_r1(R1::ILLEGAL_COMMAND.bits(), None),
+        }
+    }
+
+    fn queue_r1(&mut self, r1: u8, next: Option<Box<CardPhase>>) {
+        let mut q = VecDeque::new();
+        q.push_back(r1);
+        self.phase = CardPhase::SendingResponse { queue: q, next };
+    }
+}
+
+struct MockSpi(Rc<RefCell<MockState>>);
+struct MockCs(Rc<RefCell<MockState>>);
+struct MockDelay(Rc<RefCell<MockState>>);
+
+impl SpiErrorType for MockSpi {
+    type Error = Infallible;
+}
+
+impl SpiBus<u8> for MockSpi {
+    async fn read(&mut self, _words: &mut [u8]) -> Result<(), Self::Error> {
+        panic!("driver must not call SpiBus::read (MOSI must stay 0xFF)");
+    }
+
+    async fn write(&mut self, words: &[u8]) -> Result<(), Self::Error> {
+        let mut st = self.0.borrow_mut();
+        for &b in words {
+            st.transfer_byte(b);
+        }
+        Ok(())
+    }
+
+    async fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Self::Error> {
+        let mut st = self.0.borrow_mut();
+        let len = read.len().max(write.len());
+        for i in 0..len {
+            let mosi = write.get(i).copied().unwrap_or(0xFF);
+            let miso = st.transfer_byte(mosi);
+            if let Some(dst) = read.get_mut(i) {
+                *dst = miso;
+            }
+        }
+        Ok(())
+    }
+
+    async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
+        let mut st = self.0.borrow_mut();
+        for w in words.iter_mut() {
+            *w = st.transfer_byte(*w);
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        self.0.borrow_mut().flush_count += 1;
+        Ok(())
+    }
+}
+
+impl DigitalErrorType for MockCs {
+    type Error = Infallible;
+}
+
+impl OutputPin for MockCs {
+    fn set_low(&mut self) -> Result<(), Self::Error> {
+        self.0.borrow_mut().set_cs(false);
+        Ok(())
+    }
+
+    fn set_high(&mut self) -> Result<(), Self::Error> {
+        self.0.borrow_mut().set_cs(true);
+        Ok(())
+    }
+}
+
+impl DelayNs for MockDelay {
+    async fn delay_ns(&mut self, ns: u32) {
+        self.0.borrow_mut().elapsed_us += u64::from(ns).div_ceil(1_000);
+    }
+
+    async fn delay_us(&mut self, us: u32) {
+        self.0.borrow_mut().elapsed_us += u64::from(us);
+    }
+
+    async fn delay_ms(&mut self, ms: u32) {
+        self.0.borrow_mut().elapsed_us += u64::from(ms) * 1_000;
+    }
+}
+
+fn make_card(
+    mock_cfg: MockConfig,
+    drv_cfg: Config,
+) -> (SdCard<MockSpi, MockCs, MockDelay>, Rc<RefCell<MockState>>) {
+    let state = Rc::new(RefCell::new(MockState::new(mock_cfg)));
+    let card = SdCard::new_with_config(
+        MockSpi(Rc::clone(&state)),
+        MockCs(Rc::clone(&state)),
+        MockDelay(Rc::clone(&state)),
+        drv_cfg,
+    );
+    (card, state)
+}
+
+fn pattern_block(seed: u8) -> [u8; BLOCK_SIZE] {
+    let mut b = [0u8; BLOCK_SIZE];
+    for (i, byte) in b.iter_mut().enumerate() {
+        *byte = seed.wrapping_add(i as u8);
+    }
+    b
+}
+
+// -----------------------------------------------------------------------------
+// Integration tests
+// -----------------------------------------------------------------------------
+
+#[test]
+fn init_sdhc_and_report_metadata() {
+    let mock_cfg = MockConfig::new(MockCardKind::SdV2HighCapacity, 1024);
+    let (mut card, state) = make_card(mock_cfg, Config::default());
+
+    assert!(!card.is_initialized());
+    assert_eq!(card.card_info(), None);
+
+    let info = block_on(card.init()).expect("init should succeed");
+    assert!(card.is_initialized());
+    assert_eq!(info.card_type, CardType::SdV2HighCapacity);
+    assert_eq!(info.num_blocks(), 1024);
+    assert_eq!(info.size_bytes(), 1024 * 512);
+    assert_eq!(info.cid.manufacturer_id(), 0x03);
+    assert_eq!(info.cid.product_name(), *b"TEST1");
+    assert_eq!(info.cid.manufacturing_date(), (2026, 12));
+
+    let size = block_on(card.size()).expect("BlockDevice::size");
+    assert_eq!(size, 1024 * 512);
+
+    let st = state.borrow();
+    assert!(st.trailing_clocks_since_cs_high >= 8);
+    assert!(st.cs_high);
+}
+
+#[test]
+fn init_sdsc_v2_and_sdv1_byte_addressed_rw() {
+    for (kind, expected_type) in [
+        (MockCardKind::SdV2StandardCapacity, CardType::SdV2StandardCapacity),
+        (MockCardKind::SdV1, CardType::SdV1),
+    ] {
+        let mock_cfg = MockConfig::new(kind, 64);
+        let (mut card, state) = make_card(mock_cfg, Config::default());
+
+        let info = block_on(card.init()).expect("init should succeed");
+        assert_eq!(info.card_type, expected_type);
+        assert_eq!(info.num_blocks(), 64);
+
+        // Verify CMD16(512) was issued for byte-addressed cards.
+        assert!(state.borrow().commands_seen.contains(&(16, 512)));
+
+        let tx = pattern_block(0x33);
+        block_on(card.write_blocks(5, &[tx])).expect("write should succeed");
+        assert!(state.borrow().commands_seen.contains(&(24, 5 * 512)));
+
+        let mut rx = [[0u8; BLOCK_SIZE]];
+        block_on(card.read_blocks(5, &mut rx)).expect("read should succeed");
+        assert!(state.borrow().commands_seen.contains(&(17, 5 * 512)));
+        assert_eq!(rx[0], tx);
+    }
+}
+
+#[test]
+fn single_and_multi_block_rw_and_block_device_trait() {
+    let mock_cfg = MockConfig::new(MockCardKind::SdV2HighCapacity, 1024);
+    let (mut card, state) = make_card(mock_cfg, Config::default());
+    block_on(card.init()).unwrap();
+
+    // Multi-block write via BlockDevice<512> with A1 alignment
+    let tx_blocks = [
+        Aligned::<A1, _>(pattern_block(0x10)),
+        Aligned::<A1, _>(pattern_block(0x20)),
+        Aligned::<A1, _>(pattern_block(0x30)),
+    ];
+    block_on(card.write(12, &tx_blocks)).expect("multi-block write");
+
+    {
+        let st = state.borrow();
+        assert_eq!(st.last_pre_erase_count, Some(3));
+        assert!(st.commands_seen.contains(&(23, 3)));
+        assert!(st.commands_seen.contains(&(25, 12)));
+    }
+
+    // Multi-block read via BlockDevice<512>
+    let mut rx_blocks = [
+        Aligned::<A1, _>([0u8; BLOCK_SIZE]),
+        Aligned::<A1, _>([0u8; BLOCK_SIZE]),
+        Aligned::<A1, _>([0u8; BLOCK_SIZE]),
+    ];
+    block_on(card.read(12, &mut rx_blocks)).expect("multi-block read");
+    for (rx, tx) in rx_blocks.iter().zip(tx_blocks.iter()) {
+        assert_eq!(&**rx, &**tx);
+    }
+    assert!(state.borrow().commands_seen.contains(&(18, 12)));
+    assert!(state.borrow().commands_seen.contains(&(12, 0)));
+    assert!(state.borrow().expect_stuff_byte_after_cmd12);
+
+    // Single-block read via inherent method matches middle block
+    let mut single = [[0u8; BLOCK_SIZE]];
+    block_on(card.read_blocks(13, &mut single)).expect("single read");
+    assert_eq!(single[0], *tx_blocks[1]);
+}
+
+#[test]
+fn crc16_enabled_roundtrip_and_errors() {
+    let drv_cfg = Config {
+        enable_crc: true,
+        ..Config::default()
+    };
+
+    // Valid roundtrip with CRC16 enabled
+    let (mut card, state) = make_card(MockConfig::new(MockCardKind::SdV2HighCapacity, 1024), drv_cfg);
+    block_on(card.init()).unwrap();
+    assert!(state.borrow().crc_enabled);
+
+    let tx = [pattern_block(0x55), pattern_block(0xAA)];
+    block_on(card.write_blocks(0, &tx)).expect("CRC write should succeed");
+
+    let mut rx = [[0u8; BLOCK_SIZE]; 2];
+    block_on(card.read_blocks(0, &mut rx)).expect("CRC read should succeed");
+    assert_eq!(rx, tx);
+
+    // Corrupted read CRC16
+    state.borrow_mut().cfg.corrupt_read_crc = true;
+    let err = block_on(card.read_blocks(0, &mut rx)).unwrap_err();
+    assert!(matches!(err, Error::CrcMismatch { .. }), "got {err:?}");
+    assert!(state.borrow().cs_high, "CS must be released on error");
+
+    // Write rejected due to CRC error token (0x0B)
+    state.borrow_mut().cfg.corrupt_read_crc = false;
+    state.borrow_mut().cfg.write_reject_token = Some(0x0B);
+    let err = block_on(card.write_blocks(0, &tx[..1])).unwrap_err();
+    assert_eq!(err, Error::WriteCrcError);
+    assert!(state.borrow().cs_high);
+}
+
+#[test]
+fn timeouts_advance_delay_timer() {
+    // 1. ACMD41 timeout
+    let mut mock_cfg = MockConfig::new(MockCardKind::SdV2HighCapacity, 1024);
+    mock_cfg.acmd41_hang_forever = true;
+    let drv_cfg = Config {
+        init_timeout_ms: 150,
+        ..Config::default()
+    };
+    let (mut card, state) = make_card(mock_cfg, drv_cfg);
+    let err = block_on(card.init()).unwrap_err();
+    assert_eq!(err, Error::Timeout);
+    assert!(state.borrow().elapsed_us >= 150_000);
+
+    // 2. Read data-token timeout
+    let mock_cfg = MockConfig::new(MockCardKind::SdV2HighCapacity, 1024);
+    let drv_cfg = Config {
+        read_timeout_ms: 50,
+        ..Config::default()
+    };
+    let (mut card, state) = make_card(mock_cfg, drv_cfg);
+    block_on(card.init()).unwrap();
+    let before = state.borrow().elapsed_us;
+    state.borrow_mut().cfg.read_hang_forever = true;
+    let mut buf = [[0u8; BLOCK_SIZE]];
+    let err = block_on(card.read_blocks(0, &mut buf)).unwrap_err();
+    assert_eq!(err, Error::Timeout);
+    assert!(state.borrow().elapsed_us - before >= 50_000);
+    assert!(state.borrow().cs_high);
+
+    // 3. Write busy timeout
+    let mock_cfg = MockConfig::new(MockCardKind::SdV2HighCapacity, 1024);
+    let drv_cfg = Config {
+        write_timeout_ms: 80,
+        ..Config::default()
+    };
+    let (mut card, state) = make_card(mock_cfg, drv_cfg);
+    block_on(card.init()).unwrap();
+    let before = state.borrow().elapsed_us;
+    state.borrow_mut().cfg.write_hang_forever = true;
+    let err = block_on(card.write_blocks(0, &[pattern_block(1)])).unwrap_err();
+    assert_eq!(err, Error::Timeout);
+    assert!(state.borrow().elapsed_us - before >= 80_000);
+    assert!(state.borrow().cs_high);
+}
+
+#[test]
+fn protocol_errors_and_unsupported_cards() {
+    // CMD8 voltage mismatch
+    let mut mock_cfg = MockConfig::new(MockCardKind::SdV2HighCapacity, 1024);
+    mock_cfg.cmd8_voltage_byte = 0x02;
+    let (mut card, _) = make_card(mock_cfg, Config::default());
+    assert_eq!(block_on(card.init()), Err(Error::VoltageMismatch));
+
+    // CMD8 check pattern mismatch
+    let mut mock_cfg = MockConfig::new(MockCardKind::SdV2HighCapacity, 1024);
+    mock_cfg.cmd8_pattern_byte = 0x55;
+    let (mut card, _) = make_card(mock_cfg, Config::default());
+    assert_eq!(block_on(card.init()), Err(Error::CheckPatternMismatch));
+
+    // Unsupported MMC card (ACMD41 returns ILLEGAL_COMMAND)
+    let mock_cfg = MockConfig::new(MockCardKind::MmcUnsupported, 64);
+    let (mut card, _) = make_card(mock_cfg, Config::default());
+    assert_eq!(block_on(card.init()), Err(Error::UnsupportedCard));
+
+    // Read data error token
+    let (mut card, state) = make_card(MockConfig::new(MockCardKind::SdV2HighCapacity, 1024), Config::default());
+    block_on(card.init()).unwrap();
+    state.borrow_mut().cfg.read_error_token = Some(DataErrorToken::CARD_ECC_FAILED.bits());
+    let mut buf = [[0u8; BLOCK_SIZE]];
+    assert_eq!(
+        block_on(card.read_blocks(0, &mut buf)),
+        Err(Error::DataError(DataErrorToken::CARD_ECC_FAILED))
+    );
+
+    // Write rejected (0x0D)
+    state.borrow_mut().cfg.read_error_token = None;
+    state.borrow_mut().cfg.write_reject_token = Some(0x0D);
+    assert_eq!(
+        block_on(card.write_blocks(0, &[pattern_block(2)])),
+        Err(Error::WriteRejected)
+    );
+
+    // CMD13 post-write status error
+    state.borrow_mut().cfg.write_reject_token = None;
+    state.borrow_mut().cfg.cmd13_status = 0x04;
+    assert_eq!(
+        block_on(card.write_blocks(0, &[pattern_block(3)])),
+        Err(Error::WriteStatusError {
+            r1: R1::empty(),
+            status: 0x04
+        })
+    );
+}
+
+#[test]
+fn power_down_lifecycle_and_edge_cases() {
+    let (mut card, state) = make_card(MockConfig::new(MockCardKind::SdV2HighCapacity, 1024), Config::default());
+
+    // Calling operations before init returns NotInitialized
+    let mut buf = [[0u8; BLOCK_SIZE]];
+    assert_eq!(block_on(card.read_blocks(0, &mut buf)), Err(Error::NotInitialized));
+    assert_eq!(block_on(card.write_blocks(0, &buf)), Err(Error::NotInitialized));
+    assert_eq!(block_on(card.size()), Err(Error::NotInitialized));
+    assert_eq!(block_on(card.flush()), Err(Error::NotInitialized));
+    assert_eq!(block_on(card.deinit()), Ok(())); // no-op when uninitialized
+
+    block_on(card.init()).unwrap();
+
+    // Empty slices are no-ops
+    assert_eq!(block_on(card.read_blocks(0, &mut [])), Ok(()));
+    assert_eq!(block_on(card.write_blocks(0, &[])), Ok(()));
+
+    // Bounds check catches overflow and past-end access
+    assert_eq!(block_on(card.read_blocks(1024, &mut buf)), Err(Error::AddressOutOfRange));
+    assert_eq!(block_on(card.read_blocks(u32::MAX, &mut buf)), Err(Error::AddressOutOfRange));
+
+    // flush() waits until card exits busy state
+    let busy_target = state.borrow().elapsed_us + 5_000;
+    state.borrow_mut().pending_external_busy_until_us = Some(busy_target);
+    block_on(card.flush()).expect("flush should wait for busy release");
+    assert!(state.borrow().elapsed_us >= busy_target);
+
+    // deinit() clears initialized state
+    block_on(card.deinit()).expect("deinit should succeed");
+    assert!(!card.is_initialized());
+    assert_eq!(block_on(card.size()), Err(Error::NotInitialized));
+
+    // into_parts() + reconstruct + re-init works
+    let (spi, cs, delay) = card.into_parts();
+    let mut card = SdCard::new(spi, cs, delay);
+    block_on(card.init()).expect("re-init should succeed");
+    assert!(card.is_initialized());
+
+    // mark_uninitialized() clears state without bus traffic
+    let flushes_before = state.borrow().flush_count;
+    card.mark_uninitialized();
+    assert!(!card.is_initialized());
+    assert_eq!(state.borrow().flush_count, flushes_before);
+}
