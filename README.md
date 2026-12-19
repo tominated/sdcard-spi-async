@@ -10,9 +10,9 @@ Implements `block_device_driver::BlockDevice<512>` (`0.2.0`) with `aligned::A1` 
 
 - **100% SD-spec SPI framing:** Owns `SpiBus<u8>` + `OutputPin` (CS) + `DelayNs` for clean CS-high power-on clocks, `N_wr >= 1` dummy byte before write tokens, `N_br` after stop token, write response token polling, CS held low across command → dynamic poll → DMA payload → CRC, and trailing clocks after CS high.
 - **Card support:** SDv1, SDv2+ SDSC (byte-addressed with `CMD16`), and SDHC/SDXC (block-addressed). Parses CSD (v1/v2/v3) and CID registers.
-- **Single & multi-block transfers:** `CMD17`/`CMD24` for single blocks; `CMD18` (+ `CMD12`, tolerating end-of-card prefetch flags) and `CMD25` (with optional `ACMD23` pre-erase, `0xFD` stop token, and busy-aware `CMD12` abort on errors) for multi-block transfers.
+- **Single & multi-block transfers:** `CMD17`/`CMD24` for single blocks; `CMD18` (+ `CMD12`, tolerating end-of-card prefetch flags) and `CMD25` (with optional `ACMD23` pre-erase, `0xFD` stop token, and busy-aware `CMD12` abort on block-boundary write rejections) for multi-block transfers.
 - **Integrity options:** Always transmits valid CRC7 on commands; optional CRC16 verification (`CMD59`) and post-write `CMD13` status check (`R2Status`).
-- **Async-friendly & cancellation safe:** Time-based timeouts with tiered async yielding via `DelayNs`. Dropping an in-flight future (even during flush/teardown) immediately raises CS (if still owned) and marks the card uninitialized so subsequent calls fail safely with `Error::NotInitialized` until `init()` is called again.
+- **Async-friendly & cancellation safe:** Time-based timeouts with tiered async yielding via `DelayNs`. Dropping an in-flight future (even during flush/teardown) or encountering a desynchronizing bus/framing error raises CS (if still owned) and marks the card uninitialized so subsequent calls fail safely with `Error::NotInitialized` until `init()` is called again.
 - **Safe hard power-down:** Runtime lifecycle state with `flush()`, `deinit()`, `mark_uninitialized()`, and `into_parts()`.
 - **Optional logging:** `defmt` and `log` Cargo features (off by default).
 
@@ -23,13 +23,20 @@ Most off-the-shelf SD cards formatted on a desktop OS have an MBR partition tabl
 ```rust
 use aligned::{A1, Aligned};
 use block_device_driver::BlockDevice;
+use embassy_rp::bind_interrupts;
 use embassy_rp::gpio::{Input, Level, Output, Pull};
-use embassy_rp::peripherals::{PIN_16, PIN_18, PIN_19};
+use embassy_rp::peripherals::{DMA_CH0, DMA_CH1, PIN_16, PIN_17, PIN_18, PIN_19, SPI0};
+use embassy_rp::spi::{Config as SpiConfig, Spi};
 use embassy_rp::Peri;
 use embassy_time::Delay;
 use exfat_slim::asynchronous::file_system::FileSystem;
 use mbr_nostd::{MasterBootRecord, PartitionTable};
 use sdcard_spi_async::{BLOCK_SIZE, SdCard};
+
+bind_interrupts!(struct Irqs {
+    DMA_IRQ_0 => embassy_rp::dma::InterruptHandler<DMA_CH0>,
+                 embassy_rp::dma::InterruptHandler<DMA_CH1>;
+});
 
 #[derive(Debug)]
 struct PartitionDevice<D> {
@@ -78,16 +85,34 @@ impl<D: BlockDevice<BLOCK_SIZE>> BlockDevice<BLOCK_SIZE> for PartitionDevice<D> 
 }
 
 async fn run(
-    mut card: SdCard<impl embedded_hal_async::spi::SpiBus<u8>, Output<'_>, Delay>,
-    sck: Peri<'_, PIN_18>,
-    mosi: Peri<'_, PIN_19>,
-    miso: Peri<'_, PIN_16>,
+    spi0: Peri<'_, SPI0>,
+    mut sck: Peri<'_, PIN_18>,
+    mut mosi: Peri<'_, PIN_19>,
+    mut miso: Peri<'_, PIN_16>,
+    cs_pin: Peri<'_, PIN_17>,
+    dma_tx: Peri<'_, DMA_CH0>,
+    dma_rx: Peri<'_, DMA_CH1>,
 ) {
-    // 1. Initialize at <= 400 kHz.
+    // 1. Start SPI at <= 400 kHz, reborrowing pins so they can be parked after `drop(spi)`.
+    let mut spi_cfg = SpiConfig::default();
+    spi_cfg.frequency = 400_000;
+    let spi = Spi::new(
+        spi0,
+        sck.reborrow(),
+        mosi.reborrow(),
+        miso.reborrow(),
+        dma_tx,
+        dma_rx,
+        Irqs,
+        spi_cfg,
+    );
+    let cs = Output::new(cs_pin, Level::High);
+
+    let mut card = SdCard::new(spi, cs, Delay);
     let _info = card.init().await.unwrap();
 
-    // 2. Increase SPI frequency up to 25 MHz (on embassy-rp):
-    //    card.spi_mut().set_frequency(25_000_000);
+    // 2. Increase SPI frequency up to 25 MHz.
+    card.spi_mut().set_frequency(25_000_000);
 
     // 3. Read MBR sector 0 to locate the first non-empty partition.
     let mut sector0 = [Aligned::<A1, _>([0u8; BLOCK_SIZE])];
@@ -121,9 +146,8 @@ async fn run(
     // Important on embassy-rp:
     // - `Spi` does not store its GPIO pins and has no `Drop` impl, so `drop(spi)` leaves PL022
     //   enabled with MOSI still driven HIGH (3.3 V), back-powering the card through its ESD diodes.
-    // - Dropping `Output`/`Flex` resets `pad_ctrl` (clearing `ISO`), so you MUST keep these pin
-    //   handles alive (do not drop them while VCC is gated off).
-    // - Reborrow SCK/MOSI/MISO when constructing `Spi::new(...)`, then park them like this:
+    // - Dropping `Output`/`Input`/`Flex` resets `pad_ctrl` (clearing `ISO`/`PDE`), so you MUST
+    //   keep these pin handles alive while VCC is gated off.
     let _sck_low = Output::new(sck, Level::Low);
     let _mosi_low = Output::new(mosi, Level::Low);
     let _miso_pd = Input::new(miso, Pull::Down);

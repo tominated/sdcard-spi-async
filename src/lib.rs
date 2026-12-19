@@ -59,8 +59,8 @@
 //!
 //! // 4. Safe hard power-down: flush FS -> deinit card -> drop Spi -> park pins low.
 //! //    On embassy-rp, dropping `Spi` leaves PL022 enabled with MOSI driven HIGH, and
-//! //    dropping `Output`/`Flex` resets `pad_ctrl` (clearing `ISO`), so keep these pin
-//! //    handles alive while VCC is gated off.
+//! //    dropping `Output`/`Input`/`Flex` resets `pad_ctrl` (clearing `ISO`/`PDE`), so keep these
+//! //    pin handles alive while VCC is gated off.
 //! let mut card = fs.unmount().await;
 //! card.deinit().await.unwrap();
 //! let (spi, mut cs, _delay) = card.into_parts();

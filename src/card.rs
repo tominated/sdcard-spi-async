@@ -72,7 +72,6 @@ where
     D: DelayNs,
 {
     fn check_r1_ok(&mut self, cmd: Command, r1: R1) -> Result<(), Error<SPI::Error, CsE>> {
-        let _ = cmd;
         if r1.is_empty() {
             Ok(())
         } else {
@@ -86,24 +85,24 @@ where
         }
     }
 
-    async fn send_command(
+    async fn send_frame_and_poll_r1(
         &mut self,
         cmd: Command,
         arg: u32,
-        wait_ready: bool,
+        discard_stuff_byte: bool,
     ) -> Result<R1, Error<SPI::Error, CsE>> {
-        if wait_ready {
-            self.wait_not_busy(self.config.write_timeout_ms)
-                .await
-                .inspect_err(|_| warn!("Timed out waiting ready before {:?}", cmd))?;
-        }
-
         let [a0, a1, a2, a3] = arg.to_be_bytes();
         let mut frame = [cmd.start_byte(), a0, a1, a2, a3, 0];
         frame[5] = command_crc7(&frame[..5]);
 
         trace!("TX {:?} arg={:#010x}", cmd, arg);
         self.spi.write(&frame).await.map_err(Error::Spi)?;
+
+        // CMD18 requires discarding one stuff byte before polling R1.
+        // On CMD25 aborts, some cards emit R1 immediately with no stuff byte.
+        if discard_stuff_byte {
+            let _ = self.read_byte().await?;
+        }
 
         for _ in 0..NCR_MAX_BYTES {
             let byte = self.read_byte().await?;
@@ -117,64 +116,49 @@ where
         Err(Error::NoResponse)
     }
 
+    async fn send_command(
+        &mut self,
+        cmd: Command,
+        arg: u32,
+        wait_ready: bool,
+    ) -> Result<R1, Error<SPI::Error, CsE>> {
+        if wait_ready {
+            self.wait_not_busy(self.config.write_timeout_ms)
+                .await
+                .inspect_err(|_| warn!("Timed out waiting ready before {:?}", cmd))?;
+        }
+        self.send_frame_and_poll_r1(cmd, arg, false).await
+    }
+
     async fn send_stop_transmission(
         &mut self,
         discard_stuff_byte: bool,
         busy_timeout_ms: u32,
         allow_end_of_card_err: bool,
     ) -> Result<(), Error<SPI::Error, CsE>> {
-        let mut frame = [Command::StopTransmission.start_byte(), 0, 0, 0, 0, 0];
-        frame[5] = command_crc7(&frame[..5]);
-
-        trace!("TX CMD12 (stop transmission)");
-        self.spi.write(&frame).await.map_err(Error::Spi)?;
-
-        // CMD18 requires discarding one stuff byte before polling R1.
-        // On CMD25 aborts, some cards emit R1 immediately with no stuff byte.
-        if discard_stuff_byte {
-            let _ = self.read_byte().await?;
-        }
-
-        let mut r1 = None;
-        for _ in 0..NCR_MAX_BYTES {
-            let byte = self.read_byte().await?;
-            if byte & 0x80 == 0 {
-                r1 = Some(R1::from_bits_retain(byte));
-                break;
+        let res = async {
+            let r1 = self
+                .send_frame_and_poll_r1(Command::StopTransmission, 0, discard_stuff_byte)
+                .await?;
+            let allowed = if allow_end_of_card_err {
+                R1::ADDRESS_ERROR | R1::PARAMETER_ERROR
+            } else {
+                R1::empty()
+            };
+            if !(r1 - allowed).is_empty() {
+                warn!("CMD12 failed with {:?}", r1);
+                return Err(Error::CommandError(r1));
             }
+            self.wait_not_busy(busy_timeout_ms)
+                .await
+                .inspect_err(|_| warn!("Timed out waiting for card ready after CMD12"))
         }
-        let r1 = match r1 {
-            Some(r) => r,
-            None => {
-                warn!("No response to CMD12");
-                self.invalidate_card = true;
-                return Err(Error::NoResponse);
-            }
-        };
-        trace!("RX CMD12 -> {:?}", r1);
+        .await;
 
-        if r1.contains(R1::IN_IDLE_STATE) {
-            warn!("SD card returned IN_IDLE_STATE on CMD12");
+        if res.is_err() {
             self.invalidate_card = true;
-            return Err(Error::CommandError(r1));
         }
-        let allowed = if allow_end_of_card_err {
-            R1::ADDRESS_ERROR | R1::PARAMETER_ERROR
-        } else {
-            R1::empty()
-        };
-        if !(r1 - allowed).is_empty() {
-            warn!("CMD12 failed with {:?}", r1);
-            self.invalidate_card = true;
-            return Err(Error::CommandError(r1));
-        }
-
-        self.wait_not_busy(busy_timeout_ms)
-            .await
-            .inspect_err(|_| {
-                warn!("Timed out waiting for card ready after CMD12");
-                self.invalidate_card = true;
-            })
+        res
     }
 
     async fn wait_for_byte(
@@ -328,7 +312,6 @@ where
 }
 
 fn check_acmd_r1<SpiE, CsE>(cmd: Command, r1: R1) -> Result<(), Error<SpiE, CsE>> {
-    let _ = cmd;
     if r1.contains(R1::ILLEGAL_COMMAND) {
         debug!("Card rejected {:?} with ILLEGAL_COMMAND (unsupported)", cmd);
         Err(Error::UnsupportedCard)
@@ -462,10 +445,10 @@ impl<SPI, CS, D> SdCard<SPI, CS, D> {
     /// Consumes the driver and returns the underlying `(spi, cs, delay)` peripherals.
     ///
     /// For safe hard power-off on `embassy-rp` (where dropping `Spi` does **not** release or
-    /// reset its GPIO pins, and dropping `Output` resets `pad_ctrl` including `ISO`), call
-    /// [`deinit()`](Self::deinit) first, call `into_parts()`, drop `spi`, drive the reborrowed
-    /// SCK/MOSI/CS pins low (and configure MISO as pull-down input until VCC is cut), and keep
-    /// those pin handles alive while power is off.
+    /// reset its GPIO pins, and dropping `Output`/`Input`/`Flex` resets `pad_ctrl` including
+    /// `ISO`/`PDE`), call [`deinit()`](Self::deinit) first, call `into_parts()`, drop `spi`, drive
+    /// the reborrowed SCK/MOSI/CS pins low, configure MISO as pull-down input before VCC is cut,
+    /// and keep those pin handles alive while power is off.
     #[must_use]
     pub fn into_parts(self) -> (SPI, CS, D) {
         (self.spi, self.cs, self.delay)
@@ -636,6 +619,8 @@ where
 
                 // Always attempt CMD12 so the card does not remain stuck streaming data.
                 // Some cards prefetch past the final block and flag ADDRESS_ERROR/PARAMETER_ERROR.
+                // `send_stop_transmission` invalidates the card on any error; `with_cs` also
+                // invalidates on any desynchronizing `stream_res` error.
                 let stop_res = s
                     .send_stop_transmission(
                         true,
@@ -643,9 +628,6 @@ where
                         stream_res.is_ok() && reaches_end,
                     )
                     .await;
-                if stop_res.is_err() {
-                    s.invalidate_card = true;
-                }
                 stream_res?;
                 stop_res
             }
@@ -695,35 +677,32 @@ where
                 .await;
 
                 if let Err(err) = data_res {
-                    // Per SD spec Section 7.2.4, wait for busy release before issuing CMD12 so
-                    // DO=0x00 cannot swallow the command or be mistaken for R1=0x00.
-                    let ready_res = s.wait_not_busy(s.config.write_timeout_ms).await;
-                    if ready_res.is_ok() {
-                        let stop_res = s
-                            .send_stop_transmission(false, s.config.write_timeout_ms, false)
-                            .await;
-                        if stop_res.is_err() {
+                    // Only send CMD12 after clean block-boundary rejections (WriteCrcError /
+                    // WriteRejected). For Timeout/Spi/NoResponse/UnexpectedResponse, skip the
+                    // second busy-wait and CMD12 so we don't double-wait or inject bytes into a
+                    // mid-packet stream; `with_cs` invalidates card state automatically.
+                    if matches!(err, Error::WriteCrcError | Error::WriteRejected) {
+                        // Per SD spec Section 7.2.4, wait for busy release before issuing CMD12 so
+                        // DO=0x00 cannot swallow the command or be mistaken for R1=0x00.
+                        if s.wait_not_busy(s.config.write_timeout_ms).await.is_ok() {
+                            let _ = s
+                                .send_stop_transmission(false, s.config.write_timeout_ms, false)
+                                .await;
+                        } else {
+                            warn!("Card stayed busy before CMD25 abort; invalidating state");
                             s.invalidate_card = true;
                         }
-                    } else {
-                        warn!("Card stayed busy before CMD25 abort; invalidating state");
-                        s.invalidate_card = true;
                     }
                     return Err(err);
                 }
 
                 // Normal termination: N_wr >= 1 before stop token, N_br >= 1 after stop token.
-                // Do not send CMD12 if the post-0xFD busy wait times out; invalidate instead.
+                // Do not send CMD12 if the post-0xFD busy wait times out; `with_cs` invalidates.
                 s.spi
                     .write(&[DUMMY_BYTE, MULTI_WRITE_STOP_TOKEN, DUMMY_BYTE])
                     .await
                     .map_err(Error::Spi)?;
-                s.wait_not_busy(s.config.write_timeout_ms)
-                    .await
-                    .inspect_err(|_| {
-                        warn!("Timed out waiting ready after CMD25 stop token");
-                        s.invalidate_card = true;
-                    })
+                s.wait_not_busy(s.config.write_timeout_ms).await
             })
             .await?;
         }
@@ -796,8 +775,26 @@ where
             (Ok(()), Ok(()))
         };
 
-        let teardown_ok =
-            !invalidate && flush_before.is_ok() && cs_high.is_ok() && trail_write.is_ok() && flush_after.is_ok();
+        // Any bus/framing error or post-init IN_IDLE_STATE invalidates cached card state so the
+        // next call returns NotInitialized until `init()` re-synchronizes the card.
+        let res_desyncs = matches!(
+            res,
+            Err(Error::Spi(_)
+                | Error::Cs(_)
+                | Error::Timeout
+                | Error::NoResponse
+                | Error::UnexpectedResponse(_))
+        ) || matches!(
+            res,
+            Err(Error::CommandError(r1) | Error::WriteStatusError { r1, .. })
+                if r1.contains(R1::IN_IDLE_STATE)
+        );
+        let teardown_ok = !invalidate
+            && !res_desyncs
+            && flush_before.is_ok()
+            && cs_high.is_ok()
+            && trail_write.is_ok()
+            && flush_after.is_ok();
         if teardown_ok {
             guard.armed = false;
         }
@@ -939,8 +936,8 @@ where
             let r1 = s
                 .send_command(Command::SetWrBlkEraseCount, count, true)
                 .await?;
-            if r1.contains(R1::ILLEGAL_COMMAND) && !r1.contains(R1::IN_IDLE_STATE) {
-                debug!("ACMD23 not supported by card ({:?}), continuing without pre-erase", r1);
+            if r1 == R1::ILLEGAL_COMMAND {
+                debug!("ACMD23 not supported by card, continuing without pre-erase");
                 return Ok(());
             }
             s.check_r1_ok(Command::SetWrBlkEraseCount, r1)

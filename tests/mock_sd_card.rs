@@ -164,6 +164,9 @@ struct MockConfig {
     yield_on_next_delay: bool,
     yield_on_trail_write: bool,
     fail_spi_flush_on_call: Option<usize>,
+    fail_spi_write_on_call: Option<usize>,
+    fail_spi_transfer_on_call: Option<usize>,
+    yield_on_flush_call: Option<usize>,
     fail_cs_high: bool,
     csd_raw: [u8; 16],
     cid_raw: [u8; 16],
@@ -233,6 +236,9 @@ impl MockConfig {
             yield_on_next_delay: false,
             yield_on_trail_write: false,
             fail_spi_flush_on_call: None,
+            fail_spi_write_on_call: None,
+            fail_spi_transfer_on_call: None,
+            yield_on_flush_call: None,
             fail_cs_high: false,
             csd_raw,
             cid_raw,
@@ -271,10 +277,13 @@ struct MockState {
     commands_seen: Vec<(u8, u32)>,
     last_pre_erase_count: Option<u32>,
     flush_count: usize,
+    write_count: usize,
+    transfer_count: usize,
     pending_external_busy_until_us: Option<u64>,
     saw_cmd12_stuff_byte_check: bool,
     yielded_once: bool,
     yielded_trail_once: bool,
+    yielded_flush_once: bool,
     saw_trail_write_after_cs_high_err: bool,
 }
 
@@ -301,10 +310,13 @@ impl MockState {
             commands_seen: Vec::new(),
             last_pre_erase_count: None,
             flush_count: 0,
+            write_count: 0,
+            transfer_count: 0,
             pending_external_busy_until_us: None,
             saw_cmd12_stuff_byte_check: false,
             yielded_once: false,
             yielded_trail_once: false,
+            yielded_flush_once: false,
             saw_trail_write_after_cs_high_err: false,
         }
     }
@@ -904,6 +916,10 @@ impl SpiBus<u8> for MockSpi {
     async fn write(&mut self, words: &[u8]) -> Result<(), Self::Error> {
         let should_yield = {
             let mut st = self.0.borrow_mut();
+            st.write_count += 1;
+            if st.cfg.fail_spi_write_on_call == Some(st.write_count) {
+                return Err(MockSpiError);
+            }
             if st.cs_high && st.cfg.fail_cs_high {
                 st.saw_trail_write_after_cs_high_err = true;
             }
@@ -938,6 +954,10 @@ impl SpiBus<u8> for MockSpi {
 
     async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Self::Error> {
         let mut st = self.0.borrow_mut();
+        st.transfer_count += 1;
+        if st.cfg.fail_spi_transfer_on_call == Some(st.transfer_count) {
+            return Err(MockSpiError);
+        }
         for w in words.iter_mut() {
             *w = st.transfer_byte(*w);
         }
@@ -945,9 +965,20 @@ impl SpiBus<u8> for MockSpi {
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        let mut st = self.0.borrow_mut();
-        st.flush_count += 1;
-        if st.cfg.fail_spi_flush_on_call == Some(st.flush_count) {
+        let (should_yield, should_fail) = {
+            let mut st = self.0.borrow_mut();
+            st.flush_count += 1;
+            let fail = st.cfg.fail_spi_flush_on_call == Some(st.flush_count);
+            let yld = st.cfg.yield_on_flush_call == Some(st.flush_count) && !st.yielded_flush_once;
+            if yld {
+                st.yielded_flush_once = true;
+            }
+            (yld, fail)
+        };
+        if should_yield {
+            YieldOnce.await;
+        }
+        if should_fail {
             return Err(MockSpiError);
         }
         Ok(())
@@ -1348,9 +1379,12 @@ fn protocol_errors_and_idle_invalidation() {
         block_on(card.read_blocks(0, &mut buf)),
         Err(Error::UnexpectedResponse(0x00))
     );
+    assert!(!card.is_initialized(), "UnexpectedResponse invalidates card");
 
-    // Post-init IN_IDLE_STATE on read rejects AND invalidates card.
+    // Re-init; post-init IN_IDLE_STATE on read rejects AND invalidates card.
     state.borrow_mut().cfg.read_raw_token_override = None;
+    state.borrow_mut().trailing_clocks_since_cs_high = 8;
+    block_on(card.init()).unwrap();
     state.borrow_mut().cfg.inject_idle_on_next_cmd = true;
     assert_eq!(
         block_on(card.read_blocks(0, &mut buf)),
@@ -1503,4 +1537,162 @@ fn power_down_lifecycle_and_edge_cases() {
     card.mark_uninitialized();
     assert!(!card.is_initialized());
     assert_eq!(state.borrow().flush_count, flushes_before);
+}
+
+#[test]
+fn mid_transfer_spi_errors_invalidate_without_cmd12() {
+    // 1. Mid-payload SPI write error during CMD24 invalidates card.
+    let (mut card, state) = make_card(
+        MockConfig::new(MockCardKind::SdV2HighCapacity, 1024),
+        Config::default(),
+    );
+    block_on(card.init()).unwrap();
+    let fail_at = state.borrow().write_count + 3; // command (1) + [0xFF, 0xFE] (2) + payload (3)
+    state.borrow_mut().cfg.fail_spi_write_on_call = Some(fail_at);
+    assert_eq!(
+        block_on(card.write_blocks(0, &[pattern_block(0x11)])),
+        Err(Error::Spi(MockSpiError))
+    );
+    assert!(!card.is_initialized());
+
+    // 2. Mid-payload SPI write error during CMD25 skips CMD12 and invalidates card.
+    {
+        let mut st = state.borrow_mut();
+        st.cfg.fail_spi_write_on_call = None;
+        st.cs_high = true;
+        st.trailing_clocks_since_cs_high = 8;
+        st.phase = CardPhase::Idle;
+    }
+    block_on(card.init()).unwrap();
+    {
+        let mut st = state.borrow_mut();
+        st.commands_seen.clear();
+        // ACMD23 uses 2 writes (CMD55 + CMD23); CMD25 uses write + [0xFF, 0xFC] + payload
+        let target = st.write_count + 5;
+        st.cfg.fail_spi_write_on_call = Some(target);
+    }
+    let tx = [pattern_block(1), pattern_block(2)];
+    assert_eq!(
+        block_on(card.write_blocks(0, &tx)),
+        Err(Error::Spi(MockSpiError))
+    );
+    assert!(!card.is_initialized());
+    assert!(
+        !state.borrow().commands_seen.iter().any(|&(c, _)| c == 12),
+        "must not send CMD12 into a mid-packet write stream"
+    );
+}
+
+#[test]
+fn cmd25_busy_timeout_does_not_double_wait() {
+    let mut drv_cfg = Config::new();
+    drv_cfg.write_timeout_ms = 60;
+    let (mut card, state) = make_card(
+        MockConfig::new(MockCardKind::SdV2HighCapacity, 1024),
+        drv_cfg,
+    );
+    block_on(card.init()).unwrap();
+
+    let before = state.borrow().elapsed_us;
+    state.borrow_mut().cfg.write_hang_forever = true;
+    let tx = [pattern_block(1), pattern_block(2)];
+    assert_eq!(block_on(card.write_blocks(0, &tx)), Err(Error::Timeout));
+    let elapsed = state.borrow().elapsed_us - before;
+    assert!(
+        (60_000..120_000).contains(&elapsed),
+        "unexpected wait {elapsed} µs"
+    );
+    assert!(!card.is_initialized());
+}
+
+#[test]
+fn write_response_upper_bits_and_cmd12_stuff_byte_on_write_abort() {
+    let (mut card, state) = make_card(
+        MockConfig::new(MockCardKind::SdV2HighCapacity, 1024),
+        Config::default(),
+    );
+    block_on(card.init()).unwrap();
+
+    // Non-zero upper bits on write response tokens (xxx0_SSS1):
+    state.borrow_mut().cfg.write_reject_token = Some(0xE5); // accepted
+    block_on(card.write_blocks(0, &[pattern_block(1)])).expect("0xE5 should be accepted");
+
+    state.borrow_mut().cfg.write_reject_token = Some(0xEB); // CRC error
+    assert_eq!(
+        block_on(card.write_blocks(0, &[pattern_block(2)])),
+        Err(Error::WriteCrcError)
+    );
+
+    state.borrow_mut().cfg.write_reject_token = Some(0xED); // write error
+    assert_eq!(
+        block_on(card.write_blocks(0, &[pattern_block(3)])),
+        Err(Error::WriteRejected)
+    );
+
+    // Non-0xFF stuff byte on CMD25 abort fails closed (invalidates card) while returning WriteRejected.
+    {
+        let mut st = state.borrow_mut();
+        st.cfg.cmd12_stuff_byte_on_write_abort = true;
+        st.cfg.write_reject_token = Some(0x0D);
+    }
+    let tx = [pattern_block(4), pattern_block(5)];
+    assert_eq!(
+        block_on(card.write_blocks(0, &tx)),
+        Err(Error::WriteRejected)
+    );
+    assert!(!card.is_initialized());
+}
+
+#[test]
+fn flush_after_error_and_flush_cancellation_invalidate_card() {
+    let (mut card, state) = make_card(
+        MockConfig::new(MockCardKind::SdV2HighCapacity, 1024),
+        Config::default(),
+    );
+    block_on(card.init()).unwrap();
+
+    // 1. Failing flush_after (second flush in with_cs) invalidates card.
+    let mut buf = [[0u8; BLOCK_SIZE]];
+    let flush_after_idx = state.borrow().flush_count + 2;
+    state.borrow_mut().cfg.fail_spi_flush_on_call = Some(flush_after_idx);
+    assert_eq!(
+        block_on(card.read_blocks(0, &mut buf)),
+        Err(Error::Spi(MockSpiError))
+    );
+    assert!(!card.is_initialized());
+
+    // 2. Cancelling inside flush_before invalidates card.
+    {
+        let mut st = state.borrow_mut();
+        st.cfg.fail_spi_flush_on_call = None;
+        st.trailing_clocks_since_cs_high = 8;
+    }
+    block_on(card.init()).unwrap();
+    let flush_before_idx = state.borrow().flush_count + 1;
+    state.borrow_mut().cfg.yield_on_flush_call = Some(flush_before_idx);
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = pin!(card.read_blocks(0, &mut buf));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert!(state.borrow().cs_high);
+    assert!(!card.is_initialized());
+
+    // 3. Cancelling inside flush_after invalidates card.
+    {
+        let mut st = state.borrow_mut();
+        st.cfg.yield_on_flush_call = None;
+        st.yielded_flush_once = false;
+        st.trailing_clocks_since_cs_high = 8;
+    }
+    block_on(card.init()).unwrap();
+    let flush_after_idx = state.borrow().flush_count + 2;
+    state.borrow_mut().cfg.yield_on_flush_call = Some(flush_after_idx);
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = pin!(card.read_blocks(0, &mut buf));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert!(state.borrow().cs_high);
+    assert!(!card.is_initialized());
 }

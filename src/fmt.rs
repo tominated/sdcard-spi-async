@@ -2,41 +2,57 @@
 
 #[allow(unused_macros)]
 macro_rules! fmt_trace {
-    ($($arg:tt)*) => {{
+    ($fmt:literal $(, $arg:expr)* $(,)?) => {{
         #[cfg(feature = "defmt")]
-        defmt::trace!($($arg)*);
+        defmt::trace!($fmt $(, $arg)*);
         #[cfg(feature = "log")]
-        log::trace!($($arg)*);
+        log::trace!($fmt $(, $arg)*);
+        #[cfg(not(any(feature = "defmt", feature = "log")))]
+        if false {
+            let _ = ($($arg,)*);
+        }
     }};
 }
 
 #[allow(unused_macros)]
 macro_rules! fmt_debug {
-    ($($arg:tt)*) => {{
+    ($fmt:literal $(, $arg:expr)* $(,)?) => {{
         #[cfg(feature = "defmt")]
-        defmt::debug!($($arg)*);
+        defmt::debug!($fmt $(, $arg)*);
         #[cfg(feature = "log")]
-        log::debug!($($arg)*);
+        log::debug!($fmt $(, $arg)*);
+        #[cfg(not(any(feature = "defmt", feature = "log")))]
+        if false {
+            let _ = ($($arg,)*);
+        }
     }};
 }
 
 #[allow(unused_macros)]
 macro_rules! fmt_info {
-    ($($arg:tt)*) => {{
+    ($fmt:literal $(, $arg:expr)* $(,)?) => {{
         #[cfg(feature = "defmt")]
-        defmt::info!($($arg)*);
+        defmt::info!($fmt $(, $arg)*);
         #[cfg(feature = "log")]
-        log::info!($($arg)*);
+        log::info!($fmt $(, $arg)*);
+        #[cfg(not(any(feature = "defmt", feature = "log")))]
+        if false {
+            let _ = ($($arg,)*);
+        }
     }};
 }
 
 #[allow(unused_macros)]
 macro_rules! fmt_warn {
-    ($($arg:tt)*) => {{
+    ($fmt:literal $(, $arg:expr)* $(,)?) => {{
         #[cfg(feature = "defmt")]
-        defmt::warn!($($arg)*);
+        defmt::warn!($fmt $(, $arg)*);
         #[cfg(feature = "log")]
-        log::warn!($($arg)*);
+        log::warn!($fmt $(, $arg)*);
+        #[cfg(not(any(feature = "defmt", feature = "log")))]
+        if false {
+            let _ = ($($arg,)*);
+        }
     }};
 }
 

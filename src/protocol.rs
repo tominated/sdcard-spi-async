@@ -101,25 +101,28 @@ impl Command {
 }
 
 #[cfg(feature = "defmt")]
-fn format_flags(
-    fmt: defmt::Formatter,
-    name: &str,
-    bits: u8,
-    flags: &[(u8, &str)],
-) {
-    defmt::write!(fmt, "{}({=u8:#04x}", name, bits);
-    let mut first = true;
-    for &(mask, label) in flags {
-        if bits & mask != 0 {
-            if first {
-                defmt::write!(fmt, ": {}", label);
-                first = false;
-            } else {
-                defmt::write!(fmt, " | {}", label);
+macro_rules! impl_defmt_bitflags {
+    ($ty:ident, $header:literal, [ $( ($flag:ident, $first_lbl:literal, $rest_lbl:literal) ),+ $(,)? ]) => {
+        impl defmt::Format for $ty {
+            fn format(&self, fmt: defmt::Formatter) {
+                let bits = self.bits();
+                defmt::write!(fmt, $header, bits);
+                let mut first = true;
+                $(
+                    if self.contains(Self::$flag) {
+                        if first {
+                            defmt::write!(fmt, $first_lbl);
+                            first = false;
+                        } else {
+                            defmt::write!(fmt, $rest_lbl);
+                        }
+                    }
+                )+
+                let _ = first;
+                defmt::write!(fmt, ")");
             }
         }
-    }
-    defmt::write!(fmt, ")");
+    };
 }
 
 bitflags! {
@@ -152,24 +155,19 @@ impl R1 {
 }
 
 #[cfg(feature = "defmt")]
-impl defmt::Format for R1 {
-    fn format(&self, fmt: defmt::Formatter) {
-        format_flags(
-            fmt,
-            "R1",
-            self.bits(),
-            &[
-                (Self::IN_IDLE_STATE.bits(), "IDLE"),
-                (Self::ERASE_RESET.bits(), "ERASE_RESET"),
-                (Self::ILLEGAL_COMMAND.bits(), "ILLEGAL"),
-                (Self::CRC_ERROR.bits(), "CRC"),
-                (Self::ERASE_SEQUENCE_ERROR.bits(), "ERASE_SEQ"),
-                (Self::ADDRESS_ERROR.bits(), "ADDR"),
-                (Self::PARAMETER_ERROR.bits(), "PARAM"),
-            ],
-        );
-    }
-}
+impl_defmt_bitflags!(
+    R1,
+    "R1({=u8:#04x}",
+    [
+        (IN_IDLE_STATE, ": IDLE", " | IDLE"),
+        (ERASE_RESET, ": ERASE_RESET", " | ERASE_RESET"),
+        (ILLEGAL_COMMAND, ": ILLEGAL", " | ILLEGAL"),
+        (CRC_ERROR, ": CRC", " | CRC"),
+        (ERASE_SEQUENCE_ERROR, ": ERASE_SEQ", " | ERASE_SEQ"),
+        (ADDRESS_ERROR, ": ADDR", " | ADDR"),
+        (PARAMETER_ERROR, ": PARAM", " | PARAM"),
+    ]
+);
 
 bitflags! {
     /// Second status byte of the `R2` response returned by `CMD13` (`SEND_STATUS`).
@@ -197,25 +195,20 @@ bitflags! {
 }
 
 #[cfg(feature = "defmt")]
-impl defmt::Format for R2Status {
-    fn format(&self, fmt: defmt::Formatter) {
-        format_flags(
-            fmt,
-            "R2Status",
-            self.bits(),
-            &[
-                (Self::CARD_IS_LOCKED.bits(), "LOCKED"),
-                (Self::WP_ERASE_SKIP.bits(), "WP_ERASE_SKIP"),
-                (Self::ERROR.bits(), "ERR"),
-                (Self::CC_ERROR.bits(), "CC_ERR"),
-                (Self::CARD_ECC_FAILED.bits(), "ECC"),
-                (Self::WP_VIOLATION.bits(), "WP_VIOLATION"),
-                (Self::ERASE_PARAM.bits(), "ERASE_PARAM"),
-                (Self::OUT_OF_RANGE.bits(), "OOR"),
-            ],
-        );
-    }
-}
+impl_defmt_bitflags!(
+    R2Status,
+    "R2Status({=u8:#04x}",
+    [
+        (CARD_IS_LOCKED, ": LOCKED", " | LOCKED"),
+        (WP_ERASE_SKIP, ": WP_ERASE_SKIP", " | WP_ERASE_SKIP"),
+        (ERROR, ": ERR", " | ERR"),
+        (CC_ERROR, ": CC_ERR", " | CC_ERR"),
+        (CARD_ECC_FAILED, ": ECC", " | ECC"),
+        (WP_VIOLATION, ": WP_VIOLATION", " | WP_VIOLATION"),
+        (ERASE_PARAM, ": ERASE_PARAM", " | ERASE_PARAM"),
+        (OUT_OF_RANGE, ": OOR", " | OOR"),
+    ]
+);
 
 bitflags! {
     /// Data error token received instead of `DATA_START_TOKEN` during a read.
@@ -233,18 +226,13 @@ bitflags! {
 }
 
 #[cfg(feature = "defmt")]
-impl defmt::Format for DataErrorToken {
-    fn format(&self, fmt: defmt::Formatter) {
-        format_flags(
-            fmt,
-            "DataErrorToken",
-            self.bits(),
-            &[
-                (Self::ERROR.bits(), "ERR"),
-                (Self::CC_ERROR.bits(), "CC_ERR"),
-                (Self::CARD_ECC_FAILED.bits(), "ECC"),
-                (Self::OUT_OF_RANGE.bits(), "OOR"),
-            ],
-        );
-    }
-}
+impl_defmt_bitflags!(
+    DataErrorToken,
+    "DataErrorToken({=u8:#04x}",
+    [
+        (ERROR, ": ERR", " | ERR"),
+        (CC_ERROR, ": CC_ERR", " | CC_ERR"),
+        (CARD_ECC_FAILED, ": ECC", " | ECC"),
+        (OUT_OF_RANGE, ": OOR", " | OOR"),
+    ]
+);
