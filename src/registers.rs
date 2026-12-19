@@ -4,7 +4,7 @@ use crate::protocol::BLOCK_SIZE;
 
 /// Detected SD card generation and addressing mode.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum CardType {
     /// SD Version 1.x (byte-addressed).
@@ -36,7 +36,7 @@ const fn extract_bits(raw: &[u8; 16], msb: u8, lsb: u8) -> u32 {
 /// Parsed Card-Specific Data (`CSD`) register (16 bytes).
 ///
 /// Supports CSD Structure Version 1.0 (SDSC), Version 2.0 (SDHC/SDXC), and Version 3.0 (SDUC).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Csd {
     raw: [u8; 16],
@@ -113,7 +113,7 @@ impl Csd {
 }
 
 /// Parsed Card Identification (`CID`) register (16 bytes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Cid {
     raw: [u8; 16],
@@ -179,7 +179,8 @@ impl Cid {
 }
 
 /// Summary of an initialized SD card's identity, type, and capacity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct CardInfo {
     /// Detected card type and addressing mode.

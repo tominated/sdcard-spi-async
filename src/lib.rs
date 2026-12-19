@@ -14,7 +14,7 @@
 //!
 //! ```ignore
 //! use embassy_rp::bind_interrupts;
-//! use embassy_rp::gpio::{Level, Output};
+//! use embassy_rp::gpio::{Input, Level, Output, Pull};
 //! use embassy_rp::peripherals::{DMA_CH0, DMA_CH1};
 //! use embassy_rp::spi::{Config as SpiConfig, Spi};
 //! use embassy_time::Delay;
@@ -26,7 +26,7 @@
 //!                  embassy_rp::dma::InterruptHandler<DMA_CH1>;
 //! });
 //!
-//! // Reborrow SCK/MOSI/MISO so they can be driven low after dropping `Spi` for hard power-off.
+//! // Reborrow SCK/MOSI/MISO so they can be placed in a safe state after dropping `Spi`.
 //! let mut sck = p.PIN_18;
 //! let mut mosi = p.PIN_19;
 //! let mut miso = p.PIN_16;
@@ -47,26 +47,30 @@
 //! let cs = Output::new(p.PIN_17, Level::High);
 //!
 //! let mut card = SdCard::new(spi, cs, Delay);
-//! let _info = card.init().await?;
+//! let _info = card.init().await.unwrap();
 //!
 //! // 2. Raise clock speed after init (up to 25 MHz for standard SPI mode).
 //! card.spi_mut().set_frequency(25_000_000);
 //!
 //! // 3. Mount directly (if unpartitioned) or through a thin MBR offset wrapper.
+//! //    Note: `exfat-slim` 0.7 requires Rust 1.89+.
 //! let mut fs: FileSystem<_, 512, 4> = FileSystem::new(card);
-//! fs.write("/hello.txt", b"hello from RP2350").await?;
+//! fs.write("/hello.txt", b"hello from RP2350").await.unwrap();
 //!
-//! // 4. Safe hard power-down: flush FS -> deinit card -> drop Spi -> drive all SPI pins LOW.
-//! //    (On embassy-rp, dropping `Spi` leaves PL022 enabled and MOSI driven HIGH.)
+//! // 4. Safe hard power-down: flush FS -> deinit card -> drop Spi -> park pins low.
+//! //    On embassy-rp, dropping `Spi` leaves PL022 enabled with MOSI driven HIGH, and
+//! //    dropping `Output`/`Flex` resets `pad_ctrl` (clearing `ISO`), so keep these pin
+//! //    handles alive while VCC is gated off.
 //! let mut card = fs.unmount().await;
-//! card.deinit().await?;
+//! card.deinit().await.unwrap();
 //! let (spi, mut cs, _delay) = card.into_parts();
 //! drop(spi);
+//! cs.set_low();
 //! let _sck_low = Output::new(sck, Level::Low);
 //! let _mosi_low = Output::new(mosi, Level::Low);
-//! let _miso_low = Output::new(miso, Level::Low);
-//! cs.set_low();
-//! // Keep the low outputs alive while VCC is gated off (or enable RP2350 pad isolation).
+//! // Use pull-down input on MISO (avoiding push-pull contention if the card briefly drives DO).
+//! let _miso_pd = Input::new(miso, Pull::Down);
+//! // Cut SD card VCC now and keep `cs`, `_sck_low`, `_mosi_low`, `_miso_pd` alive until power-up.
 //! ```
 
 mod card;
@@ -80,5 +84,5 @@ mod registers;
 pub use card::SdCard;
 pub use config::Config;
 pub use error::Error;
-pub use protocol::{BLOCK_SIZE, DataErrorToken, R1};
+pub use protocol::{BLOCK_SIZE, DataErrorToken, R1, R2Status};
 pub use registers::{CardInfo, CardType, Cid, Csd};

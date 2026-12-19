@@ -1,6 +1,7 @@
 //! Async SPI SD card driver implementation.
 
 use core::fmt;
+use core::marker::PhantomData;
 
 use aligned::Aligned;
 use block_device_driver::BlockDevice;
@@ -13,10 +14,11 @@ use crate::crc::{command_crc7, crc16};
 use crate::error::Error;
 use crate::fmt::{debug, info, trace, warn};
 use crate::protocol::{
-    ACMD23_MAX_BLOCKS, ACMD41_HCS, BLOCK_SIZE, CMD8_CHECK_PATTERN, CMD8_VHS_2V7_3V6, Command,
-    DATA_RESP_ACCEPTED, DATA_RESP_CRC_ERROR, DATA_RESP_MASK, DATA_RESP_WRITE_ERROR,
-    DATA_START_TOKEN, DUMMY_BYTE, DataErrorToken, MULTI_WRITE_START_TOKEN, MULTI_WRITE_STOP_TOKEN,
-    NCR_MAX_BYTES, OCR_CCS, OCR_POWER_UP_STATUS, R1,
+    ACMD23_MAX_BLOCKS, ACMD41_HCS, BLOCK_SIZE, CMD8_CHECK_PATTERN, CMD8_CHECK_PATTERN_BYTE,
+    CMD8_VHS_2V7_3V6, CMD8_VHS_ECHO, Command, DATA_RESP_ACCEPTED, DATA_RESP_CRC_ERROR,
+    DATA_RESP_MASK, DATA_RESP_WRITE_ERROR, DATA_START_TOKEN, DUMMY_BYTE, DataErrorToken,
+    MULTI_WRITE_START_TOKEN, MULTI_WRITE_STOP_TOKEN, NCR_MAX_BYTES, OCR_CCS, OCR_POWER_UP_STATUS,
+    R1, R2Status,
 };
 use crate::registers::{CardInfo, CardType, Cid, Csd};
 
@@ -35,10 +37,11 @@ const SHORT_POLL_US: u32 = 100;
 const SHORT_PHASE_LIMIT_US: u32 = 2_000;
 const LONG_POLL_US: u32 = 1_000;
 
-/// Drop guard that ensures CS is driven high and cached card state is invalidated if an
-/// in-flight transaction future is cancelled (dropped) before completing cleanly.
+/// Drop guard that ensures CS is driven high (if still owned) and cached card state is
+/// invalidated if an in-flight transaction future is cancelled or completes with an uncertain
+/// bus/card state.
 struct TransactionGuard<'a, CS: OutputPin> {
-    cs: &'a mut CS,
+    cs: Option<&'a mut CS>,
     card: &'a mut Option<CardInfo>,
     armed: bool,
 }
@@ -46,32 +49,53 @@ struct TransactionGuard<'a, CS: OutputPin> {
 impl<CS: OutputPin> Drop for TransactionGuard<'_, CS> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.cs.set_high();
+            if let Some(cs) = self.cs.take() {
+                let _ = cs.set_high();
+            }
             *self.card = None;
         }
     }
 }
 
 /// Active CS-selected SPI session scoped to a single chip-select assertion.
-struct Session<'a, SPI, D> {
+struct Session<'a, SPI, D, CsE> {
     spi: &'a mut SPI,
     delay: &'a mut D,
     config: Config,
+    invalidate_card: bool,
+    _cs_err: PhantomData<fn() -> CsE>,
 }
 
-impl<SPI, D> Session<'_, SPI, D>
+impl<SPI, D, CsE> Session<'_, SPI, D, CsE>
 where
     SPI: SpiBus<u8>,
     D: DelayNs,
 {
-    async fn send_command<CsE>(
+    fn check_r1_ok(&mut self, cmd: Command, r1: R1) -> Result<(), Error<SPI::Error, CsE>> {
+        let _ = cmd;
+        if r1.is_empty() {
+            Ok(())
+        } else {
+            if r1.contains(R1::IN_IDLE_STATE) {
+                warn!("SD card unexpectedly returned IN_IDLE_STATE on {:?}", cmd);
+                self.invalidate_card = true;
+            } else {
+                debug!("SD command {:?} failed with {:?}", cmd, r1);
+            }
+            Err(Error::CommandError(r1))
+        }
+    }
+
+    async fn send_command(
         &mut self,
         cmd: Command,
         arg: u32,
         wait_ready: bool,
     ) -> Result<R1, Error<SPI::Error, CsE>> {
         if wait_ready {
-            self.wait_not_busy(self.config.write_timeout_ms).await?;
+            self.wait_not_busy(self.config.write_timeout_ms)
+                .await
+                .inspect_err(|_| warn!("Timed out waiting ready before {:?}", cmd))?;
         }
 
         let [a0, a1, a2, a3] = arg.to_be_bytes();
@@ -81,30 +105,86 @@ where
         trace!("TX {:?} arg={:#010x}", cmd, arg);
         self.spi.write(&frame).await.map_err(Error::Spi)?;
 
-        // CMD12 requires discarding one stuff byte before polling R1.
-        if cmd == Command::StopTransmission {
-            let _ = self.read_byte::<CsE>().await?;
-        }
-
         for _ in 0..NCR_MAX_BYTES {
-            let byte = self.read_byte::<CsE>().await?;
+            let byte = self.read_byte().await?;
             if byte & 0x80 == 0 {
                 let r1 = R1::from_bits_retain(byte);
                 trace!("RX {:?} -> {:?}", cmd, r1);
                 return Ok(r1);
             }
         }
+        debug!("No response (N_CR) for {:?}", cmd);
         Err(Error::NoResponse)
     }
 
-    async fn wait_for_byte<CsE>(
+    async fn send_stop_transmission(
+        &mut self,
+        discard_stuff_byte: bool,
+        busy_timeout_ms: u32,
+        allow_end_of_card_err: bool,
+    ) -> Result<(), Error<SPI::Error, CsE>> {
+        let mut frame = [Command::StopTransmission.start_byte(), 0, 0, 0, 0, 0];
+        frame[5] = command_crc7(&frame[..5]);
+
+        trace!("TX CMD12 (stop transmission)");
+        self.spi.write(&frame).await.map_err(Error::Spi)?;
+
+        // CMD18 requires discarding one stuff byte before polling R1.
+        // On CMD25 aborts, some cards emit R1 immediately with no stuff byte.
+        if discard_stuff_byte {
+            let _ = self.read_byte().await?;
+        }
+
+        let mut r1 = None;
+        for _ in 0..NCR_MAX_BYTES {
+            let byte = self.read_byte().await?;
+            if byte & 0x80 == 0 {
+                r1 = Some(R1::from_bits_retain(byte));
+                break;
+            }
+        }
+        let r1 = match r1 {
+            Some(r) => r,
+            None => {
+                warn!("No response to CMD12");
+                self.invalidate_card = true;
+                return Err(Error::NoResponse);
+            }
+        };
+        trace!("RX CMD12 -> {:?}", r1);
+
+        if r1.contains(R1::IN_IDLE_STATE) {
+            warn!("SD card returned IN_IDLE_STATE on CMD12");
+            self.invalidate_card = true;
+            return Err(Error::CommandError(r1));
+        }
+        let allowed = if allow_end_of_card_err {
+            R1::ADDRESS_ERROR | R1::PARAMETER_ERROR
+        } else {
+            R1::empty()
+        };
+        if !(r1 - allowed).is_empty() {
+            warn!("CMD12 failed with {:?}", r1);
+            self.invalidate_card = true;
+            return Err(Error::CommandError(r1));
+        }
+
+        self.wait_not_busy(busy_timeout_ms)
+            .await
+            .inspect_err(|_| {
+                warn!("Timed out waiting for card ready after CMD12");
+                self.invalidate_card = true;
+            })
+    }
+
+    async fn wait_for_byte(
         &mut self,
         fast_polls: usize,
         timeout_ms: u32,
         pred: impl Fn(u8) -> bool,
     ) -> Result<u8, Error<SPI::Error, CsE>> {
         for _ in 0..fast_polls {
-            let byte = self.read_byte::<CsE>().await?;
+            let byte = self.read_byte().await?;
             if pred(byte) {
                 return Ok(byte);
             }
@@ -122,60 +202,73 @@ where
             self.delay.delay_us(step_us).await;
             elapsed_us += u64::from(step_us);
 
-            let byte = self.read_byte::<CsE>().await?;
+            let byte = self.read_byte().await?;
             if pred(byte) {
                 return Ok(byte);
             }
         }
+        debug!("SD busy/token poll timed out after {} ms", timeout_ms);
         Err(Error::Timeout)
     }
 
-    async fn wait_not_busy<CsE>(&mut self, timeout_ms: u32) -> Result<(), Error<SPI::Error, CsE>> {
-        self.wait_for_byte::<CsE>(FAST_BUSY_POLLS, timeout_ms, |b| b == DUMMY_BYTE)
+    async fn wait_not_busy(&mut self, timeout_ms: u32) -> Result<(), Error<SPI::Error, CsE>> {
+        self.wait_for_byte(FAST_BUSY_POLLS, timeout_ms, |b| b == DUMMY_BYTE)
             .await?;
         Ok(())
     }
 
-    async fn wait_data_start_token<CsE>(
+    async fn wait_data_start_token(
         &mut self,
         timeout_ms: u32,
     ) -> Result<(), Error<SPI::Error, CsE>> {
         let byte = self
-            .wait_for_byte::<CsE>(FAST_READ_POLLS, timeout_ms, |b| b != DUMMY_BYTE)
+            .wait_for_byte(FAST_READ_POLLS, timeout_ms, |b| b != DUMMY_BYTE)
             .await?;
         match byte {
             DATA_START_TOKEN => Ok(()),
             // Valid SD data error tokens are 0x01..=0x0F; 0x00 typically indicates a shorted MISO line.
             b if b != 0 && b & 0xF0 == 0 => {
-                Err(Error::DataError(DataErrorToken::from_bits_truncate(b)))
+                let token = DataErrorToken::from_bits_truncate(b);
+                warn!("SD read data error token: {:?}", token);
+                Err(Error::DataError(token))
             }
-            b => Err(Error::UnexpectedResponse(b)),
+            b => {
+                warn!("SD unexpected data start token: {:#04x}", b);
+                Err(Error::UnexpectedResponse(b))
+            }
         }
     }
 
-    async fn read_data_packet<CsE>(&mut self, dst: &mut [u8]) -> Result<(), Error<SPI::Error, CsE>> {
-        self.wait_data_start_token::<CsE>(self.config.read_timeout_ms)
+    async fn read_data_packet(&mut self, dst: &mut [u8]) -> Result<(), Error<SPI::Error, CsE>> {
+        self.wait_data_start_token(self.config.read_timeout_ms)
             .await?;
-        self.read_bytes::<CsE>(dst).await?;
+        self.read_bytes(dst).await?;
         let mut crc_bytes = [0u8; 2];
-        self.read_bytes::<CsE>(&mut crc_bytes).await?;
+        self.read_bytes(&mut crc_bytes).await?;
         if self.config.enable_crc {
             let expected = u16::from_be_bytes(crc_bytes);
             let actual = crc16(dst);
             if actual != expected {
+                warn!(
+                    "SD read CRC16 mismatch: expected {:#06x}, got {:#06x}",
+                    expected, actual
+                );
                 return Err(Error::CrcMismatch { expected, actual });
             }
         }
         Ok(())
     }
 
-    async fn write_block_payload<CsE>(
+    async fn write_block_payload(
         &mut self,
         token: u8,
         src: &[u8; BLOCK_SIZE],
     ) -> Result<(), Error<SPI::Error, CsE>> {
         // Prepend one DUMMY_BYTE to guarantee N_wr >= 1 clock byte between R1/busy and start token.
-        self.spi.write(&[DUMMY_BYTE, token]).await.map_err(Error::Spi)?;
+        self.spi
+            .write(&[DUMMY_BYTE, token])
+            .await
+            .map_err(Error::Spi)?;
         self.spi.write(src).await.map_err(Error::Spi)?;
         let crc_bytes = if self.config.enable_crc {
             crc16(src).to_be_bytes()
@@ -184,26 +277,40 @@ where
         };
         self.spi.write(&crc_bytes).await.map_err(Error::Spi)?;
 
-        let resp = self.read_byte::<CsE>().await?;
+        // Poll briefly in case the card emits leading 0xFF bytes before the data response token.
+        let mut resp = None;
+        for _ in 0..NCR_MAX_BYTES {
+            let byte = self.read_byte().await?;
+            if byte != DUMMY_BYTE {
+                resp = Some(byte);
+                break;
+            }
+        }
+        let resp = resp.ok_or_else(|| {
+            warn!("No write data response token received");
+            Error::NoResponse
+        })?;
+
         match resp & DATA_RESP_MASK {
             DATA_RESP_ACCEPTED => Ok(()),
-            DATA_RESP_CRC_ERROR => Err(Error::WriteCrcError),
-            DATA_RESP_WRITE_ERROR => Err(Error::WriteRejected),
-            _ => Err(Error::UnexpectedResponse(resp)),
+            DATA_RESP_CRC_ERROR => {
+                warn!("SD write rejected: CRC error (token {:#04x})", resp);
+                Err(Error::WriteCrcError)
+            }
+            DATA_RESP_WRITE_ERROR => {
+                warn!("SD write rejected: write error (token {:#04x})", resp);
+                Err(Error::WriteRejected)
+            }
+            _ => {
+                warn!("SD unexpected write response token: {:#04x}", resp);
+                Err(Error::UnexpectedResponse(resp))
+            }
         }
-    }
-
-    async fn send_stop_transmission<CsE>(&mut self) -> Result<(), Error<SPI::Error, CsE>> {
-        let r1 = self
-            .send_command::<CsE>(Command::StopTransmission, 0, false)
-            .await?;
-        check_r1_ok(r1)?;
-        self.wait_not_busy::<CsE>(self.config.read_timeout_ms).await
     }
 
     /// Reads a single byte while driving MOSI high (`0xFF`).
     #[inline]
-    async fn read_byte<CsE>(&mut self) -> Result<u8, Error<SPI::Error, CsE>> {
+    async fn read_byte(&mut self) -> Result<u8, Error<SPI::Error, CsE>> {
         let mut buf = [DUMMY_BYTE];
         self.spi
             .transfer_in_place(&mut buf)
@@ -214,20 +321,22 @@ where
 
     /// Reads into `dst` while driving MOSI high (`0xFF`).
     #[inline]
-    async fn read_bytes<CsE>(&mut self, dst: &mut [u8]) -> Result<(), Error<SPI::Error, CsE>> {
+    async fn read_bytes(&mut self, dst: &mut [u8]) -> Result<(), Error<SPI::Error, CsE>> {
         dst.fill(DUMMY_BYTE);
         self.spi.transfer_in_place(dst).await.map_err(Error::Spi)
     }
 }
 
-/// Ensures a post-initialization `R1` response indicates Ready with no error flags
-/// (including rejecting `IN_IDLE_STATE`, which signals a brownout/reset or card swap).
-#[inline]
-fn check_r1_ok<SpiE, CsE>(r1: R1) -> Result<(), Error<SpiE, CsE>> {
-    if r1.is_empty() {
-        Ok(())
-    } else {
+fn check_acmd_r1<SpiE, CsE>(cmd: Command, r1: R1) -> Result<(), Error<SpiE, CsE>> {
+    let _ = cmd;
+    if r1.contains(R1::ILLEGAL_COMMAND) {
+        debug!("Card rejected {:?} with ILLEGAL_COMMAND (unsupported)", cmd);
+        Err(Error::UnsupportedCard)
+    } else if r1.has_errors() {
+        warn!("SD {:?} failed during init with {:?}", cmd, r1);
         Err(Error::CommandError(r1))
+    } else {
+        Ok(())
     }
 }
 
@@ -246,10 +355,11 @@ fn check_r1_ok<SpiE, CsE>(r1: R1) -> Result<(), Error<SpiE, CsE>> {
 ///
 /// # Cancellation safety
 ///
-/// If a future returned by a bus method is dropped before completion (for example, inside
-/// `select` or an external timeout wrapper), a drop guard immediately de-asserts CS high and
-/// marks the card uninitialized so subsequent calls return [`Error::NotInitialized`] instead of
-/// sending traffic into a desynchronized card. Call [`init()`](Self::init) to recover.
+/// If a future returned by a bus method is dropped before completing — including during the
+/// post-transfer flush, CS de-assertion, or trailing idle clock bytes — a drop guard immediately
+/// de-asserts CS high (if still owned) and marks the card uninitialized so subsequent calls return
+/// [`Error::NotInitialized`] instead of sending traffic into a desynchronized card. Call
+/// [`init()`](Self::init) to recover.
 pub struct SdCard<SPI, CS, D> {
     spi: SPI,
     cs: CS,
@@ -352,9 +462,10 @@ impl<SPI, CS, D> SdCard<SPI, CS, D> {
     /// Consumes the driver and returns the underlying `(spi, cs, delay)` peripherals.
     ///
     /// For safe hard power-off on `embassy-rp` (where dropping `Spi` does **not** release or
-    /// reset its GPIO pins), call [`deinit()`](Self::deinit) first, call `into_parts()`, drop
-    /// `spi`, and explicitly drive the reborrowed SCK, MOSI, MISO, and CS pins low before
-    /// cutting VCC to avoid back-powering the card through its ESD diodes.
+    /// reset its GPIO pins, and dropping `Output` resets `pad_ctrl` including `ISO`), call
+    /// [`deinit()`](Self::deinit) first, call `into_parts()`, drop `spi`, drive the reborrowed
+    /// SCK/MOSI/CS pins low (and configure MISO as pull-down input until VCC is cut), and keep
+    /// those pin handles alive while power is off.
     #[must_use]
     pub fn into_parts(self) -> (SPI, CS, D) {
         (self.spi, self.cs, self.delay)
@@ -394,7 +505,8 @@ where
         let card_type = if is_v2 {
             let ocr = self.read_ocr().await?;
             if (ocr & OCR_POWER_UP_STATUS) == 0 {
-                return Err(Error::UnsupportedCard);
+                warn!("SD card OCR power-up status bit still clear after ACMD41");
+                return Err(Error::Timeout);
             }
             if (ocr & OCR_CCS) != 0 {
                 CardType::SdV2HighCapacity
@@ -418,7 +530,10 @@ where
 
         // 8. Read CSD and CID registers.
         let csd_raw = self.read_register(Command::SendCsd).await?;
-        let csd = Csd::parse(csd_raw).ok_or(Error::InvalidCsd)?;
+        let csd = Csd::parse(csd_raw).ok_or_else(|| {
+            warn!("Failed to parse CSD register");
+            Error::InvalidCsd
+        })?;
         let cid_raw = self.read_register(Command::SendCid).await?;
         let cid = Cid::from_raw(cid_raw);
 
@@ -495,18 +610,21 @@ where
             return Ok(());
         }
         let cmd_addr = Self::check_and_translate_address(info, block_address, count)?;
+        let reaches_end = u64::from(block_address) + count as u64 == info.num_blocks();
 
         self.with_cs(async |s| {
             if count == 1 {
-                let r1 = s.send_command(Command::ReadSingleBlock, cmd_addr, true).await?;
-                check_r1_ok(r1)?;
+                let r1 = s
+                    .send_command(Command::ReadSingleBlock, cmd_addr, true)
+                    .await?;
+                s.check_r1_ok(Command::ReadSingleBlock, r1)?;
                 let dst = blocks.next().expect("count == 1");
                 s.read_data_packet(dst).await
             } else {
                 let r1 = s
                     .send_command(Command::ReadMultipleBlock, cmd_addr, true)
                     .await?;
-                check_r1_ok(r1)?;
+                s.check_r1_ok(Command::ReadMultipleBlock, r1)?;
 
                 let mut stream_res = Ok(());
                 for dst in blocks {
@@ -517,7 +635,17 @@ where
                 }
 
                 // Always attempt CMD12 so the card does not remain stuck streaming data.
-                let stop_res = s.send_stop_transmission().await;
+                // Some cards prefetch past the final block and flag ADDRESS_ERROR/PARAMETER_ERROR.
+                let stop_res = s
+                    .send_stop_transmission(
+                        true,
+                        s.config.read_timeout_ms,
+                        stream_res.is_ok() && reaches_end,
+                    )
+                    .await;
+                if stop_res.is_err() {
+                    s.invalidate_card = true;
+                }
                 stream_res?;
                 stop_res
             }
@@ -541,7 +669,7 @@ where
             let src = blocks.next().expect("count == 1");
             self.with_cs(async |s| {
                 let r1 = s.send_command(Command::WriteBlock, cmd_addr, true).await?;
-                check_r1_ok(r1)?;
+                s.check_r1_ok(Command::WriteBlock, r1)?;
                 s.write_block_payload(DATA_START_TOKEN, src).await?;
                 s.wait_not_busy(s.config.write_timeout_ms).await
             })
@@ -555,30 +683,47 @@ where
                 let r1 = s
                     .send_command(Command::WriteMultipleBlock, cmd_addr, true)
                     .await?;
-                check_r1_ok(r1)?;
+                s.check_r1_ok(Command::WriteMultipleBlock, r1)?;
 
-                let write_res = async {
+                let data_res = async {
                     for src in blocks {
                         s.wait_not_busy(s.config.write_timeout_ms).await?;
                         s.write_block_payload(MULTI_WRITE_START_TOKEN, src).await?;
                     }
-                    s.wait_not_busy(s.config.write_timeout_ms).await?;
-                    // N_wr >= 1 before stop token, N_br >= 1 after stop token.
-                    s.spi
-                        .write(&[DUMMY_BYTE, MULTI_WRITE_STOP_TOKEN, DUMMY_BYTE])
-                        .await
-                        .map_err(Error::Spi)?;
                     s.wait_not_busy(s.config.write_timeout_ms).await
                 }
                 .await;
 
-                if let Err(err) = write_res {
-                    // Per SD spec Section 7.2.4, abort CMD25 with CMD12 on write errors so the
-                    // card does not stay stuck in multi-block write mode.
-                    let _ = s.send_stop_transmission::<CS::Error>().await;
+                if let Err(err) = data_res {
+                    // Per SD spec Section 7.2.4, wait for busy release before issuing CMD12 so
+                    // DO=0x00 cannot swallow the command or be mistaken for R1=0x00.
+                    let ready_res = s.wait_not_busy(s.config.write_timeout_ms).await;
+                    if ready_res.is_ok() {
+                        let stop_res = s
+                            .send_stop_transmission(false, s.config.write_timeout_ms, false)
+                            .await;
+                        if stop_res.is_err() {
+                            s.invalidate_card = true;
+                        }
+                    } else {
+                        warn!("Card stayed busy before CMD25 abort; invalidating state");
+                        s.invalidate_card = true;
+                    }
                     return Err(err);
                 }
-                Ok(())
+
+                // Normal termination: N_wr >= 1 before stop token, N_br >= 1 after stop token.
+                // Do not send CMD12 if the post-0xFD busy wait times out; invalidate instead.
+                s.spi
+                    .write(&[DUMMY_BYTE, MULTI_WRITE_STOP_TOKEN, DUMMY_BYTE])
+                    .await
+                    .map_err(Error::Spi)?;
+                s.wait_not_busy(s.config.write_timeout_ms)
+                    .await
+                    .inspect_err(|_| {
+                        warn!("Timed out waiting ready after CMD25 stop token");
+                        s.invalidate_card = true;
+                    })
             })
             .await?;
         }
@@ -595,12 +740,14 @@ where
 
     async fn with_cs<T>(
         &mut self,
-        f: impl AsyncFnOnce(&mut Session<'_, SPI, D>) -> Result<T, Error<SPI::Error, CS::Error>>,
+        f: impl AsyncFnOnce(
+            &mut Session<'_, SPI, D, CS::Error>,
+        ) -> Result<T, Error<SPI::Error, CS::Error>>,
     ) -> Result<T, Error<SPI::Error, CS::Error>> {
         self.cs.set_low().map_err(Error::Cs)?;
 
         let mut guard = TransactionGuard {
-            cs: &mut self.cs,
+            cs: Some(&mut self.cs),
             card: &mut self.card,
             armed: true,
         };
@@ -608,9 +755,12 @@ where
             spi: &mut self.spi,
             delay: &mut self.delay,
             config: self.config,
+            invalidate_card: false,
+            _cs_err: PhantomData,
         };
 
         let res = f(&mut session).await;
+        let invalidate = session.invalidate_card;
         let flush_before = session
             .spi
             .flush()
@@ -618,13 +768,40 @@ where
             .map_err(Error::Spi)
             .inspect_err(|_| warn!("SPI flush error before deselect"));
 
-        // Transaction body has finished; disarm guard and complete standard deselect sequence.
-        guard.armed = false;
-        drop(guard);
+        // Keep `guard` armed through CS high, trailing clocks, and final flush so dropping
+        // the future during teardown still invalidates `self.card`.
+        let cs_high = guard
+            .cs
+            .take()
+            .expect("guard owns cs")
+            .set_high()
+            .map_err(Error::Cs)
+            .inspect_err(|_| warn!("CS set_high error during deselect"));
 
-        let cs_high = self.cs.set_high().map_err(Error::Cs);
-        let trail_write = self.spi.write(&[DUMMY_BYTE]).await.map_err(Error::Spi);
-        let flush_after = self.spi.flush().await.map_err(Error::Spi);
+        let (trail_write, flush_after) = if cs_high.is_ok() {
+            let tw = self
+                .spi
+                .write(&[DUMMY_BYTE])
+                .await
+                .map_err(Error::Spi)
+                .inspect_err(|_| warn!("SPI trailing clock write error after deselect"));
+            let fa = self
+                .spi
+                .flush()
+                .await
+                .map_err(Error::Spi)
+                .inspect_err(|_| warn!("SPI flush error after deselect"));
+            (tw, fa)
+        } else {
+            (Ok(()), Ok(()))
+        };
+
+        let teardown_ok =
+            !invalidate && flush_before.is_ok() && cs_high.is_ok() && trail_write.is_ok() && flush_after.is_ok();
+        if teardown_ok {
+            guard.armed = false;
+        }
+        drop(guard);
 
         let out = res?;
         flush_before?;
@@ -660,6 +837,7 @@ where
                 self.delay.delay_ms(CMD0_RETRY_DELAY_MS).await;
             }
         }
+        warn!("CMD0 failed after {} attempts", CMD0_MAX_RETRIES);
         Err(last_err)
     }
 
@@ -670,10 +848,12 @@ where
             if r1 == R1::IN_IDLE_STATE {
                 let mut r7 = [0u8; 4];
                 s.read_bytes(&mut r7).await?;
-                if (r7[2] & 0x0F) != 0x01 {
+                if (r7[2] & 0x0F) != CMD8_VHS_ECHO {
+                    warn!("CMD8 voltage echo mismatch: {:#04x}", r7[2]);
                     return Err(Error::VoltageMismatch);
                 }
-                if r7[3] != (CMD8_CHECK_PATTERN as u8) {
+                if r7[3] != CMD8_CHECK_PATTERN_BYTE {
+                    warn!("CMD8 check pattern mismatch: {:#04x}", r7[3]);
                     return Err(Error::CheckPatternMismatch);
                 }
                 Ok(true)
@@ -697,12 +877,7 @@ where
             let cmd55_r1 = self
                 .with_cs(async |s| s.send_command(Command::AppCmd, 0, true).await)
                 .await?;
-            if cmd55_r1.contains(R1::ILLEGAL_COMMAND) {
-                return Err(Error::UnsupportedCard);
-            }
-            if cmd55_r1.has_errors() {
-                return Err(Error::CommandError(cmd55_r1));
-            }
+            check_acmd_r1(Command::AppCmd, cmd55_r1)?;
 
             let r1 = self
                 .with_cs(async |s| s.send_command(Command::SdSendOpCond, acmd41_arg, true).await)
@@ -710,13 +885,10 @@ where
             if r1.is_empty() {
                 return Ok(());
             }
-            if r1.contains(R1::ILLEGAL_COMMAND) {
-                return Err(Error::UnsupportedCard);
-            }
-            if r1.has_errors() {
-                return Err(Error::CommandError(r1));
-            }
+            check_acmd_r1(Command::SdSendOpCond, r1)?;
+
             if elapsed_ms >= timeout_ms {
+                warn!("ACMD41 init timed out after {} ms", timeout_ms);
                 return Err(Error::Timeout);
             }
             let step = ACMD41_POLL_DELAY_MS.min(timeout_ms - elapsed_ms);
@@ -728,7 +900,7 @@ where
     async fn read_ocr(&mut self) -> Result<u32, Error<SPI::Error, CS::Error>> {
         self.with_cs(async |s| {
             let r1 = s.send_command(Command::ReadOcr, 0, true).await?;
-            check_r1_ok(r1)?;
+            s.check_r1_ok(Command::ReadOcr, r1)?;
             let mut ocr_bytes = [0u8; 4];
             s.read_bytes(&mut ocr_bytes).await?;
             Ok(u32::from_be_bytes(ocr_bytes))
@@ -739,7 +911,7 @@ where
     async fn read_register(&mut self, cmd: Command) -> Result<[u8; 16], Error<SPI::Error, CS::Error>> {
         self.with_cs(async |s| {
             let r1 = s.send_command(cmd, 0, true).await?;
-            check_r1_ok(r1)?;
+            s.check_r1_ok(cmd, r1)?;
             let mut buf = [0u8; 16];
             s.read_data_packet(&mut buf).await?;
             Ok(buf)
@@ -752,29 +924,40 @@ where
         cmd: Command,
         arg: u32,
     ) -> Result<(), Error<SPI::Error, CS::Error>> {
-        let r1 = self
-            .with_cs(async |s| s.send_command(cmd, arg, true).await)
-            .await?;
-        check_r1_ok(r1)
+        self.with_cs(async |s| {
+            let r1 = s.send_command(cmd, arg, true).await?;
+            s.check_r1_ok(cmd, r1)
+        })
+        .await
     }
 
     async fn send_acmd23(&mut self, count: u32) -> Result<(), Error<SPI::Error, CS::Error>> {
-        self.send_checked_command(Command::AppCmd, 0).await?;
-        let r1 = self
-            .with_cs(async |s| s.send_command(Command::SetWrBlkEraseCount, count, true).await)
-            .await?;
-        if r1 == R1::ILLEGAL_COMMAND {
-            debug!("ACMD23 not supported by card, continuing without pre-erase");
-            return Ok(());
-        }
-        check_r1_ok(r1)
+        // Keep CMD55 and ACMD23 under one CS assertion so APP_CMD cannot stay latched on cancel.
+        self.with_cs(async |s| {
+            let r1 = s.send_command(Command::AppCmd, 0, true).await?;
+            s.check_r1_ok(Command::AppCmd, r1)?;
+            let r1 = s
+                .send_command(Command::SetWrBlkEraseCount, count, true)
+                .await?;
+            if r1.contains(R1::ILLEGAL_COMMAND) && !r1.contains(R1::IN_IDLE_STATE) {
+                debug!("ACMD23 not supported by card ({:?}), continuing without pre-erase", r1);
+                return Ok(());
+            }
+            s.check_r1_ok(Command::SetWrBlkEraseCount, r1)
+        })
+        .await
     }
 
     async fn check_write_status(&mut self) -> Result<(), Error<SPI::Error, CS::Error>> {
         self.with_cs(async |s| {
             let r1 = s.send_command(Command::SendStatus, 0, true).await?;
-            let status = s.read_byte().await?;
-            if !r1.is_empty() || status != 0 {
+            let status = R2Status::from_bits_retain(s.read_byte().await?);
+            if r1.contains(R1::IN_IDLE_STATE) {
+                warn!("SD card returned IN_IDLE_STATE on CMD13");
+                s.invalidate_card = true;
+            }
+            if !r1.is_empty() || !status.is_empty() {
+                warn!("CMD13 post-write status error: r1={:?}, status={:?}", r1, status);
                 return Err(Error::WriteStatusError { r1, status });
             }
             Ok(())
@@ -802,13 +985,12 @@ where
         if info.card_type.is_block_addressed() {
             Ok(block_address)
         } else {
-            let last_byte = (end - 1)
-                .checked_mul(BLOCK_SIZE as u64)
-                .ok_or(Error::AddressOutOfRange)?;
-            if u32::try_from(last_byte).is_err() {
+            // `end <= u32::MAX + 1` ensures `(end - 1) * BLOCK_SIZE` cannot overflow `u64`.
+            let last_byte = (end - 1) * (BLOCK_SIZE as u64);
+            if last_byte > u64::from(u32::MAX) {
                 return Err(Error::AddressOutOfRange);
             }
-            u32::try_from(start * (BLOCK_SIZE as u64)).map_err(|_| Error::AddressOutOfRange)
+            Ok((start * (BLOCK_SIZE as u64)) as u32)
         }
     }
 }

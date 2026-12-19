@@ -1,8 +1,18 @@
 //! Runtime configuration for [`SdCard`](crate::SdCard).
 
 /// Configuration options controlling timeouts, CRC checking, and write behavior.
+///
+/// This struct is `#[non_exhaustive]`; modify fields from [`Config::new()`] or
+/// [`Config::default()`]:
+///
+/// ```
+/// use sdcard_spi_async::Config;
+///
+/// let mut cfg = Config::new();
+/// cfg.enable_crc = true;
+/// ```
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Config {
     /// Timeout for card initialization (`ACMD41` polling), in milliseconds.

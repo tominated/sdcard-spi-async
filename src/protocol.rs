@@ -20,13 +20,19 @@ pub(crate) const MULTI_WRITE_STOP_TOKEN: u8 = 0xFD;
 /// `CMD8` voltage supplied field: 2.7–3.6 V.
 pub(crate) const CMD8_VHS_2V7_3V6: u32 = 0x0000_0100;
 
+/// Expected low nibble echoed in `CMD8` `R7[2]` for 2.7–3.6 V.
+pub(crate) const CMD8_VHS_ECHO: u8 = (CMD8_VHS_2V7_3V6 >> 8) as u8;
+
 /// `CMD8` recommended check pattern.
 pub(crate) const CMD8_CHECK_PATTERN: u32 = 0x0000_00AA;
+
+/// Expected check pattern byte echoed in `CMD8` `R7[3]`.
+pub(crate) const CMD8_CHECK_PATTERN_BYTE: u8 = CMD8_CHECK_PATTERN as u8;
 
 /// `ACMD41` Host Capacity Support (HCS) bit indicating SDHC/SDXC support.
 pub(crate) const ACMD41_HCS: u32 = 0x4000_0000;
 
-/// Maximum number of response delay bytes (`N_CR`) polled after sending a command.
+/// Maximum number of response delay bytes (`N_CR`) polled after sending a command or write payload.
 pub(crate) const NCR_MAX_BYTES: usize = 16;
 
 /// Maximum block count supported by `ACMD23` (23-bit field).
@@ -94,9 +100,31 @@ impl Command {
     }
 }
 
+#[cfg(feature = "defmt")]
+fn format_flags(
+    fmt: defmt::Formatter,
+    name: &str,
+    bits: u8,
+    flags: &[(u8, &str)],
+) {
+    defmt::write!(fmt, "{}({=u8:#04x}", name, bits);
+    let mut first = true;
+    for &(mask, label) in flags {
+        if bits & mask != 0 {
+            if first {
+                defmt::write!(fmt, ": {}", label);
+                first = false;
+            } else {
+                defmt::write!(fmt, " | {}", label);
+            }
+        }
+    }
+    defmt::write!(fmt, ")");
+}
+
 bitflags! {
     /// SPI mode `R1` response byte.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
     pub struct R1: u8 {
         /// The card is in the idle state and running the initialization process.
         const IN_IDLE_STATE        = 1 << 0;
@@ -126,13 +154,72 @@ impl R1 {
 #[cfg(feature = "defmt")]
 impl defmt::Format for R1 {
     fn format(&self, fmt: defmt::Formatter) {
-        defmt::write!(fmt, "R1({=u8:#04x})", self.bits());
+        format_flags(
+            fmt,
+            "R1",
+            self.bits(),
+            &[
+                (Self::IN_IDLE_STATE.bits(), "IDLE"),
+                (Self::ERASE_RESET.bits(), "ERASE_RESET"),
+                (Self::ILLEGAL_COMMAND.bits(), "ILLEGAL"),
+                (Self::CRC_ERROR.bits(), "CRC"),
+                (Self::ERASE_SEQUENCE_ERROR.bits(), "ERASE_SEQ"),
+                (Self::ADDRESS_ERROR.bits(), "ADDR"),
+                (Self::PARAMETER_ERROR.bits(), "PARAM"),
+            ],
+        );
+    }
+}
+
+bitflags! {
+    /// Second status byte of the `R2` response returned by `CMD13` (`SEND_STATUS`).
+    ///
+    /// Matches SD Physical Layer Spec Table 7-6.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+    pub struct R2Status: u8 {
+        /// The card is locked by the host.
+        const CARD_IS_LOCKED  = 1 << 0;
+        /// Write-protect erase skip or lock/unlock command failed.
+        const WP_ERASE_SKIP   = 1 << 1;
+        /// Generic or unknown card error.
+        const ERROR           = 1 << 2;
+        /// Internal card controller error.
+        const CC_ERROR        = 1 << 3;
+        /// Card internal ECC failed to correct the data.
+        const CARD_ECC_FAILED = 1 << 4;
+        /// Attempted to write to a write-protected block.
+        const WP_VIOLATION    = 1 << 5;
+        /// Invalid selection of erase groups/blocks.
+        const ERASE_PARAM     = 1 << 6;
+        /// Argument was out of range or CSD overwrite attempted.
+        const OUT_OF_RANGE    = 1 << 7;
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for R2Status {
+    fn format(&self, fmt: defmt::Formatter) {
+        format_flags(
+            fmt,
+            "R2Status",
+            self.bits(),
+            &[
+                (Self::CARD_IS_LOCKED.bits(), "LOCKED"),
+                (Self::WP_ERASE_SKIP.bits(), "WP_ERASE_SKIP"),
+                (Self::ERROR.bits(), "ERR"),
+                (Self::CC_ERROR.bits(), "CC_ERR"),
+                (Self::CARD_ECC_FAILED.bits(), "ECC"),
+                (Self::WP_VIOLATION.bits(), "WP_VIOLATION"),
+                (Self::ERASE_PARAM.bits(), "ERASE_PARAM"),
+                (Self::OUT_OF_RANGE.bits(), "OOR"),
+            ],
+        );
     }
 }
 
 bitflags! {
     /// Data error token received instead of `DATA_START_TOKEN` during a read.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
     pub struct DataErrorToken: u8 {
         /// Unspecified error.
         const ERROR           = 1 << 0;
@@ -148,6 +235,16 @@ bitflags! {
 #[cfg(feature = "defmt")]
 impl defmt::Format for DataErrorToken {
     fn format(&self, fmt: defmt::Formatter) {
-        defmt::write!(fmt, "DataErrorToken({=u8:#04x})", self.bits());
+        format_flags(
+            fmt,
+            "DataErrorToken",
+            self.bits(),
+            &[
+                (Self::ERROR.bits(), "ERR"),
+                (Self::CC_ERROR.bits(), "CC_ERR"),
+                (Self::CARD_ECC_FAILED.bits(), "ECC"),
+                (Self::OUT_OF_RANGE.bits(), "OOR"),
+            ],
+        );
     }
 }

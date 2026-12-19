@@ -1,6 +1,6 @@
 //! Error types for SPI SD card operations.
 
-use crate::protocol::{DataErrorToken, R1};
+use crate::protocol::{DataErrorToken, R1, R2Status};
 
 /// Error returned by [`SdCard`](crate::SdCard) operations.
 #[non_exhaustive]
@@ -70,12 +70,12 @@ pub enum Error<SpiE, CsE> {
     WriteRejected,
 
     /// `CMD13` (`SEND_STATUS`) reported an error after a write operation.
-    #[error("post-write status error: r1={r1:?}, status={status:#04x}")]
+    #[error("post-write status error: r1={r1:?}, status={status:?}")]
     WriteStatusError {
         /// `R1` byte of the `R2` status response.
         r1: R1,
         /// Second byte of the `R2` status response.
-        status: u8,
+        status: R2Status,
     },
 
     /// CSD register had an unsupported version or invalid fields.
