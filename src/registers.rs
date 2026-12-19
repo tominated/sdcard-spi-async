@@ -3,6 +3,7 @@
 use crate::protocol::BLOCK_SIZE;
 
 /// Detected SD card generation and addressing mode.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum CardType {
@@ -25,26 +26,11 @@ impl CardType {
 
 /// Extracts an inclusive bit range `[msb..=lsb]` from a 128-bit SD register using
 /// SD specification bit numbering (bit 127 = MSB of `raw[0]`, bit 0 = LSB of `raw[15]`).
-///
-/// The span `msb - lsb + 1` must be in `1..=32`.
 const fn extract_bits(raw: &[u8; 16], msb: u8, lsb: u8) -> u32 {
-    debug_assert!(msb >= lsb);
-    debug_assert!(msb < 128);
-    debug_assert!((msb - lsb) < 32);
-
-    let mut value = 0u32;
-    let mut bit = msb;
-    loop {
-        let byte_idx = (127 - bit) as usize / 8;
-        let bit_in_byte = bit % 8;
-        let b = (raw[byte_idx] >> bit_in_byte) & 1;
-        value = (value << 1) | (b as u32);
-        if bit == lsb {
-            break;
-        }
-        bit -= 1;
-    }
-    value
+    debug_assert!(msb >= lsb && msb < 128 && (msb - lsb) < 32);
+    let bits = u128::from_be_bytes(*raw);
+    let width = msb - lsb + 1;
+    ((bits >> lsb) & ((1u128 << width) - 1)) as u32
 }
 
 /// Parsed Card-Specific Data (`CSD`) register (16 bytes).
@@ -60,26 +46,22 @@ impl Csd {
     /// Parses a raw 16-byte CSD register.
     ///
     /// Returns `None` if `CSD_STRUCTURE` is not version 1.0 (`0`), 2.0 (`1`), or 3.0 (`2`),
-    /// or if a CSDv1 register yields an invalid block count.
+    /// if CSDv1 `READ_BL_LEN` is outside the SD-spec range `9..=11`, or if the computed block
+    /// count is zero.
     #[must_use]
     pub fn parse(raw: [u8; 16]) -> Option<Self> {
         let structure = extract_bits(&raw, 127, 126);
         let csd = Self { raw };
         match structure {
             0 => {
-                // CSD v1.0: validate read_bl_len is plausible and capacity is non-zero.
+                // SD Physical Layer Spec Table 5-4: valid READ_BL_LEN values are 9, 10, 11.
                 let read_bl_len = extract_bits(&raw, 83, 80);
-                if read_bl_len > 15 || csd.num_blocks() == 0 {
+                if !(9..=11).contains(&read_bl_len) || csd.num_blocks() == 0 {
                     return None;
                 }
                 Some(csd)
             }
-            1 | 2 => {
-                if csd.num_blocks() == 0 {
-                    return None;
-                }
-                Some(csd)
-            }
+            1 | 2 if csd.num_blocks() != 0 => Some(csd),
             _ => None,
         }
     }
@@ -252,6 +234,18 @@ mod tests {
         assert_eq!(csd.size_bytes(), 1024 * 1024 * 1024);
         assert_eq!(csd.num_blocks(), 2 * 1024 * 1024);
         assert_eq!(csd.raw(), &raw);
+    }
+
+    #[test]
+    fn parse_csd_v1_rejects_invalid_read_bl_len() {
+        for bad_len in [0u32, 8, 12, 15] {
+            let mut raw = [0u8; 16];
+            set_bits(&mut raw, 127, 126, 0);
+            set_bits(&mut raw, 83, 80, bad_len);
+            set_bits(&mut raw, 73, 62, 100);
+            set_bits(&mut raw, 49, 47, 2);
+            assert_eq!(Csd::parse(raw), None, "expected None for READ_BL_LEN={bad_len}");
+        }
     }
 
     #[test]

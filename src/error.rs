@@ -3,6 +3,7 @@
 use crate::protocol::{DataErrorToken, R1};
 
 /// Error returned by [`SdCard`](crate::SdCard) operations.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Error<SpiE, CsE> {
@@ -14,7 +15,8 @@ pub enum Error<SpiE, CsE> {
     #[error("CS pin error: {0:?}")]
     Cs(CsE),
 
-    /// Operation required an initialized card, but `init()` has not succeeded (or `deinit()` was called).
+    /// Operation required an initialized card, but `init()` has not succeeded (or `deinit()` was called,
+    /// or a previous in-flight transfer was cancelled).
     #[error("SD card is not initialized")]
     NotInitialized,
 
@@ -30,7 +32,7 @@ pub enum Error<SpiE, CsE> {
     #[error("unexpected response byte: {0:#04x}")]
     UnexpectedResponse(u8),
 
-    /// Card returned an `R1` response with error bits set.
+    /// Card returned an `R1` response with error bits (or unexpected `IN_IDLE_STATE` after init) set.
     #[error("command error: {0:?}")]
     CommandError(R1),
 

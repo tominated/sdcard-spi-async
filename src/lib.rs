@@ -4,28 +4,50 @@
 
 //! Idiomatic `no_std`, no-alloc, async SPI SD card block driver.
 //!
-//! Built on [`embedded_hal_async::spi::SpiBus`], [`embedded_hal::digital::OutputPin`], and
-//! [`embedded_hal_async::delay::DelayNs`], and implements
-//! [`block_device_driver::BlockDevice<512>`] with [`aligned::A1`] alignment for direct use with
-//! filesystems such as `exfat-slim` and `embedded-fatfs`.
+//! Built on [`SpiBus<u8>`](embedded_hal_async::spi::SpiBus),
+//! [`OutputPin`](embedded_hal::digital::OutputPin), and
+//! [`DelayNs`](embedded_hal_async::delay::DelayNs), and implements
+//! [`BlockDevice<512>`](block_device_driver::BlockDevice) with [`aligned::A1`] alignment for
+//! direct use with filesystems such as `exfat-slim` and `embedded-fatfs`.
 //!
 //! # RP2350 (`embassy-rp`) quick start
 //!
 //! ```ignore
+//! use embassy_rp::bind_interrupts;
 //! use embassy_rp::gpio::{Level, Output};
+//! use embassy_rp::peripherals::{DMA_CH0, DMA_CH1};
 //! use embassy_rp::spi::{Config as SpiConfig, Spi};
 //! use embassy_time::Delay;
 //! use exfat_slim::asynchronous::file_system::FileSystem;
 //! use sdcard_spi_async::SdCard;
 //!
+//! bind_interrupts!(struct Irqs {
+//!     DMA_IRQ_0 => embassy_rp::dma::InterruptHandler<DMA_CH0>,
+//!                  embassy_rp::dma::InterruptHandler<DMA_CH1>;
+//! });
+//!
+//! // Reborrow SCK/MOSI/MISO so they can be driven low after dropping `Spi` for hard power-off.
+//! let mut sck = p.PIN_18;
+//! let mut mosi = p.PIN_19;
+//! let mut miso = p.PIN_16;
+//!
 //! // 1. Start SPI at <= 400 kHz for SD initialization.
 //! let mut spi_cfg = SpiConfig::default();
 //! spi_cfg.frequency = 400_000;
-//! let spi = Spi::new(p.SPI0, p.PIN_18, p.PIN_19, p.PIN_16, p.DMA_CH0, p.DMA_CH1, spi_cfg);
+//! let spi = Spi::new(
+//!     p.SPI0,
+//!     sck.reborrow(),
+//!     mosi.reborrow(),
+//!     miso.reborrow(),
+//!     p.DMA_CH0,
+//!     p.DMA_CH1,
+//!     Irqs,
+//!     spi_cfg,
+//! );
 //! let cs = Output::new(p.PIN_17, Level::High);
 //!
 //! let mut card = SdCard::new(spi, cs, Delay);
-//! let info = card.init().await?;
+//! let _info = card.init().await?;
 //!
 //! // 2. Raise clock speed after init (up to 25 MHz for standard SPI mode).
 //! card.spi_mut().set_frequency(25_000_000);
@@ -34,13 +56,17 @@
 //! let mut fs: FileSystem<_, 512, 4> = FileSystem::new(card);
 //! fs.write("/hello.txt", b"hello from RP2350").await?;
 //!
-//! // 4. Safe hard power-down: flush FS -> flush/deinit card -> drive pins low -> cut VCC.
-//! let mut card = fs.unmount().await?;
+//! // 4. Safe hard power-down: flush FS -> deinit card -> drop Spi -> drive all SPI pins LOW.
+//! //    (On embassy-rp, dropping `Spi` leaves PL022 enabled and MOSI driven HIGH.)
+//! let mut card = fs.unmount().await;
 //! card.deinit().await?;
 //! let (spi, mut cs, _delay) = card.into_parts();
 //! drop(spi);
+//! let _sck_low = Output::new(sck, Level::Low);
+//! let _mosi_low = Output::new(mosi, Level::Low);
+//! let _miso_low = Output::new(miso, Level::Low);
 //! cs.set_low();
-//! // Now safe to disable the SD card load switch / MOSFET.
+//! // Keep the low outputs alive while VCC is gated off (or enable RP2350 pad isolation).
 //! ```
 
 mod card;
@@ -51,44 +77,8 @@ mod fmt;
 mod protocol;
 mod registers;
 
-use aligned::Aligned;
-use block_device_driver::BlockDevice;
-use embedded_hal::digital::OutputPin;
-use embedded_hal_async::delay::DelayNs;
-use embedded_hal_async::spi::SpiBus;
-
 pub use card::SdCard;
 pub use config::Config;
 pub use error::Error;
-pub use protocol::{BLOCK_SIZE, DataErrorToken, Ocr, R1};
+pub use protocol::{BLOCK_SIZE, DataErrorToken, R1};
 pub use registers::{CardInfo, CardType, Cid, Csd};
-
-impl<SPI, CS, D> BlockDevice<BLOCK_SIZE> for SdCard<SPI, CS, D>
-where
-    SPI: SpiBus<u8>,
-    CS: OutputPin,
-    D: DelayNs,
-{
-    type Error = Error<SPI::Error, CS::Error>;
-    type Align = aligned::A1;
-
-    async fn read(
-        &mut self,
-        block_address: u32,
-        data: &mut [Aligned<Self::Align, [u8; BLOCK_SIZE]>],
-    ) -> Result<(), Self::Error> {
-        self.read_blocks_generic(block_address, data).await
-    }
-
-    async fn write(
-        &mut self,
-        block_address: u32,
-        data: &[Aligned<Self::Align, [u8; BLOCK_SIZE]>],
-    ) -> Result<(), Self::Error> {
-        self.write_blocks_generic(block_address, data).await
-    }
-
-    async fn size(&mut self) -> Result<u64, Self::Error> {
-        self.size_bytes().ok_or(Error::NotInitialized)
-    }
-}

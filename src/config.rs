@@ -1,6 +1,7 @@
 //! Runtime configuration for [`SdCard`](crate::SdCard).
 
-/// Configuration options controlling timeouts, retries, CRC checking, and write behavior.
+/// Configuration options controlling timeouts, CRC checking, and write behavior.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Config {
@@ -10,9 +11,7 @@ pub struct Config {
     pub read_timeout_ms: u32,
     /// Timeout waiting for the card to exit busy state (programming/flush), in milliseconds.
     pub write_timeout_ms: u32,
-    /// Maximum number of `CMD0` reset attempts during initialization.
-    pub cmd0_retries: u8,
-    /// Enables CRC16 checking on reads and writes via `CMD59(1)`.
+    /// Enables CRC16 checking on reads and writes via `CMD59(1)` during [`init()`](crate::SdCard::init).
     pub enable_crc: bool,
     /// Sends `ACMD23` (set write block erase count) before multi-block writes (`CMD25`).
     pub use_pre_erase: bool,
@@ -28,7 +27,6 @@ impl Config {
             init_timeout_ms: 1_000,
             read_timeout_ms: 200,
             write_timeout_ms: 500,
-            cmd0_retries: 10,
             enable_crc: false,
             use_pre_erase: true,
             verify_write_status: true,

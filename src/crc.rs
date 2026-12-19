@@ -1,8 +1,7 @@
 //! CRC7 (command) and CRC16-CCITT (data block) calculations for the SD SPI protocol.
 
 /// Computes the 7-bit CRC (bits 6..=0) using the SD polynomial `x^7 + x^3 + 1` (`0x09`).
-#[must_use]
-pub fn crc7(data: &[u8]) -> u8 {
+fn crc7(data: &[u8]) -> u8 {
     let mut crc: u8 = 0;
     for &byte in data {
         crc ^= byte;
@@ -18,7 +17,7 @@ pub fn crc7(data: &[u8]) -> u8 {
 
 /// Computes the trailing command frame byte containing CRC7 in bits 7..=1 and the end bit `1`.
 #[must_use]
-pub fn command_crc7(cmd_bytes: &[u8; 5]) -> u8 {
+pub(crate) fn command_crc7(cmd_bytes: &[u8]) -> u8 {
     (crc7(cmd_bytes) << 1) | 0x01
 }
 
@@ -46,7 +45,7 @@ const CRC16_TABLE: [u16; 256] = {
 /// Computes the 16-bit CRC-CCITT (polynomial `0x1021`, initial value `0x0000`, MSB-first)
 /// used for SD data blocks.
 #[must_use]
-pub fn crc16(data: &[u8]) -> u16 {
+pub(crate) fn crc16(data: &[u8]) -> u16 {
     let mut crc: u16 = 0;
     for &byte in data {
         let idx = ((crc >> 8) as u8 ^ byte) as usize;

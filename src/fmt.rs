@@ -1,62 +1,22 @@
 //! Internal logging facade forwarding to `defmt` and/or `log` when enabled.
 
-#[allow(unused_macros)]
-macro_rules! fmt_trace {
-    ($($arg:tt)*) => {{
-        #[cfg(feature = "defmt")]
-        defmt::trace!($($arg)*);
-        #[cfg(feature = "log")]
-        log::trace!($($arg)*);
-    }};
+macro_rules! define_log_macro {
+    ($internal:ident, $export:ident, $level:ident, $d:tt) => {
+        #[allow(unused_macros)]
+        macro_rules! $internal {
+            ($d($d arg:tt)*) => {{
+                #[cfg(feature = "defmt")]
+                defmt::$level!($d($d arg)*);
+                #[cfg(feature = "log")]
+                log::$level!($d($d arg)*);
+            }};
+        }
+        #[allow(unused_imports)]
+        pub(crate) use $internal as $export;
+    };
 }
 
-#[allow(unused_macros)]
-macro_rules! fmt_debug {
-    ($($arg:tt)*) => {{
-        #[cfg(feature = "defmt")]
-        defmt::debug!($($arg)*);
-        #[cfg(feature = "log")]
-        log::debug!($($arg)*);
-    }};
-}
-
-#[allow(unused_macros)]
-macro_rules! fmt_info {
-    ($($arg:tt)*) => {{
-        #[cfg(feature = "defmt")]
-        defmt::info!($($arg)*);
-        #[cfg(feature = "log")]
-        log::info!($($arg)*);
-    }};
-}
-
-#[allow(unused_macros)]
-macro_rules! fmt_warn {
-    ($($arg:tt)*) => {{
-        #[cfg(feature = "defmt")]
-        defmt::warn!($($arg)*);
-        #[cfg(feature = "log")]
-        log::warn!($($arg)*);
-    }};
-}
-
-#[allow(unused_macros)]
-macro_rules! fmt_error {
-    ($($arg:tt)*) => {{
-        #[cfg(feature = "defmt")]
-        defmt::error!($($arg)*);
-        #[cfg(feature = "log")]
-        log::error!($($arg)*);
-    }};
-}
-
-#[allow(unused_imports)]
-pub(crate) use fmt_debug as debug;
-#[allow(unused_imports)]
-pub(crate) use fmt_error as error;
-#[allow(unused_imports)]
-pub(crate) use fmt_info as info;
-#[allow(unused_imports)]
-pub(crate) use fmt_trace as trace;
-#[allow(unused_imports)]
-pub(crate) use fmt_warn as warn;
+define_log_macro!(fmt_trace, trace, trace, $);
+define_log_macro!(fmt_debug, debug, debug, $);
+define_log_macro!(fmt_info, info, info, $);
+define_log_macro!(fmt_warn, warn, warn, $);

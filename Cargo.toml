@@ -2,14 +2,15 @@
 name = "sdcard-spi-async"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Idiomatic no_std, no-alloc async SPI SD card block driver implementing embedded-hal-async and block-device-driver"
 keywords = ["sdcard", "spi", "async", "embedded-hal", "no-std"]
 categories = ["embedded", "hardware-support", "no-std", "asynchronous"]
 
 [dependencies]
-embedded-hal = "1.0"
-embedded-hal-async = "1.0"
+embedded-hal = { version = "1.0", default-features = false }
+embedded-hal-async = { version = "1.0", default-features = false }
 block-device-driver = { version = "0.2.0", default-features = false }
 aligned = { version = "0.4.2", default-features = false }
 thiserror = { version = "2.0", default-features = false }
