@@ -1,66 +1,18 @@
-//! Internal logging facade forwarding to `defmt` and/or `log` when enabled.
+//! Internal logging facade forwarding to `defmt` when enabled.
 
+#[cfg(feature = "defmt")]
+pub(crate) use defmt::{debug, info, trace, warn};
+
+#[cfg(not(feature = "defmt"))]
 #[allow(unused_macros)]
-macro_rules! fmt_trace {
-    ($fmt:literal $(, $arg:expr)* $(,)?) => {{
-        #[cfg(feature = "defmt")]
-        defmt::trace!($fmt $(, $arg)*);
-        #[cfg(feature = "log")]
-        log::trace!($fmt $(, $arg)*);
-        #[cfg(not(any(feature = "defmt", feature = "log")))]
+macro_rules! noop {
+    ($fmt:literal $(, $arg:expr)* $(,)?) => {
         if false {
             let _ = ($($arg,)*);
         }
-    }};
+    };
 }
 
-#[allow(unused_macros)]
-macro_rules! fmt_debug {
-    ($fmt:literal $(, $arg:expr)* $(,)?) => {{
-        #[cfg(feature = "defmt")]
-        defmt::debug!($fmt $(, $arg)*);
-        #[cfg(feature = "log")]
-        log::debug!($fmt $(, $arg)*);
-        #[cfg(not(any(feature = "defmt", feature = "log")))]
-        if false {
-            let _ = ($($arg,)*);
-        }
-    }};
-}
-
-#[allow(unused_macros)]
-macro_rules! fmt_info {
-    ($fmt:literal $(, $arg:expr)* $(,)?) => {{
-        #[cfg(feature = "defmt")]
-        defmt::info!($fmt $(, $arg)*);
-        #[cfg(feature = "log")]
-        log::info!($fmt $(, $arg)*);
-        #[cfg(not(any(feature = "defmt", feature = "log")))]
-        if false {
-            let _ = ($($arg,)*);
-        }
-    }};
-}
-
-#[allow(unused_macros)]
-macro_rules! fmt_warn {
-    ($fmt:literal $(, $arg:expr)* $(,)?) => {{
-        #[cfg(feature = "defmt")]
-        defmt::warn!($fmt $(, $arg)*);
-        #[cfg(feature = "log")]
-        log::warn!($fmt $(, $arg)*);
-        #[cfg(not(any(feature = "defmt", feature = "log")))]
-        if false {
-            let _ = ($($arg,)*);
-        }
-    }};
-}
-
+#[cfg(not(feature = "defmt"))]
 #[allow(unused_imports)]
-pub(crate) use fmt_debug as debug;
-#[allow(unused_imports)]
-pub(crate) use fmt_info as info;
-#[allow(unused_imports)]
-pub(crate) use fmt_trace as trace;
-#[allow(unused_imports)]
-pub(crate) use fmt_warn as warn;
+pub(crate) use {noop as debug, noop as info, noop as trace, noop as warn};

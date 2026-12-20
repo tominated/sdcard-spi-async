@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-description = "Idiomatic no_std, no-alloc async SPI SD card block driver implementing embedded-hal-async and block-device-driver"
+description = "Lean no_std, no-alloc async SPI SDHC/SDXC block driver implementing embedded-hal-async and block-device-driver"
 keywords = ["sdcard", "spi", "async", "embedded-hal", "no-std"]
 categories = ["embedded", "hardware-support", "no-std", "asynchronous"]
 
@@ -17,9 +17,7 @@ aligned = { version = "0.4.2", default-features = false }
 thiserror = { version = "2.0", default-features = false }
 bitflags = { version = "2.10", default-features = false }
 defmt = { version = "1", default-features = false, optional = true }
-log = { version = "0.4", default-features = false, optional = true }
 
 [features]
 default = []
 defmt = ["dep:defmt"]
-log = ["dep:log"]

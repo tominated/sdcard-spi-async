@@ -1,6 +1,6 @@
-//! Error types for SPI SD card operations.
+//! Error types for SPI SDHC/SDXC card operations.
 
-use crate::protocol::{DataErrorToken, R1, R2Status};
+use crate::protocol::R1;
 
 /// Error returned by [`SdCard`](crate::SdCard) operations.
 #[non_exhaustive]
@@ -15,8 +15,7 @@ pub enum Error<SpiE, CsE> {
     #[error("CS pin error: {0:?}")]
     Cs(CsE),
 
-    /// Operation required an initialized card, but `init()` has not succeeded (or `deinit()` was called,
-    /// or a previous in-flight transfer was cancelled).
+    /// Card is not initialized (call `init()` first).
     #[error("SD card is not initialized")]
     NotInitialized,
 
@@ -24,7 +23,7 @@ pub enum Error<SpiE, CsE> {
     #[error("operation timed out")]
     Timeout,
 
-    /// Card did not respond within the allowed `N_CR` byte window.
+    /// Card did not respond within the allowed byte window.
     #[error("no response from SD card")]
     NoResponse,
 
@@ -32,12 +31,12 @@ pub enum Error<SpiE, CsE> {
     #[error("unexpected response byte: {0:#04x}")]
     UnexpectedResponse(u8),
 
-    /// Card returned an `R1` response with error bits (or unexpected `IN_IDLE_STATE` after init) set.
+    /// Card returned an `R1` response with error bits (or unexpected `IN_IDLE_STATE` after init).
     #[error("command error: {0:?}")]
     CommandError(R1),
 
-    /// Card is not supported (e.g., MMC or invalid response to `ACMD41`).
-    #[error("unsupported card type")]
+    /// Only SDv2+ SDHC/SDXC block-addressed cards are supported.
+    #[error("unsupported card type (SDHC/SDXC required)")]
     UnsupportedCard,
 
     /// `CMD8` echoed an unsupported voltage range.
@@ -48,19 +47,6 @@ pub enum Error<SpiE, CsE> {
     #[error("CMD8 check pattern mismatch")]
     CheckPatternMismatch,
 
-    /// Data block CRC16 check failed on read.
-    #[error("CRC16 mismatch: expected {expected:#06x}, got {actual:#06x}")]
-    CrcMismatch {
-        /// CRC16 received from the card.
-        expected: u16,
-        /// CRC16 computed over the received block.
-        actual: u16,
-    },
-
-    /// Card returned a data error token instead of a start block token during read.
-    #[error("data error token: {0:?}")]
-    DataError(DataErrorToken),
-
     /// Card rejected a written block due to a CRC error.
     #[error("write rejected due to CRC error")]
     WriteCrcError,
@@ -69,16 +55,7 @@ pub enum Error<SpiE, CsE> {
     #[error("write rejected by card")]
     WriteRejected,
 
-    /// `CMD13` (`SEND_STATUS`) reported an error after a write operation.
-    #[error("post-write status error: r1={r1:?}, status={status:?}")]
-    WriteStatusError {
-        /// `R1` byte of the `R2` status response.
-        r1: R1,
-        /// Second byte of the `R2` status response.
-        status: R2Status,
-    },
-
-    /// CSD register had an unsupported version or invalid fields.
+    /// CSD register was not a valid CSD Version 2.0 (SDHC/SDXC) register.
     #[error("invalid or unsupported CSD register")]
     InvalidCsd,
 
