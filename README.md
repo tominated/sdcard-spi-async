@@ -144,4 +144,4 @@ async fn run(
 
 ## License
 
-Licensed under either of Apache License, Version 2.0 or MIT license at your option.
+Licensed under the MIT License (see [LICENSE](LICENSE)).
